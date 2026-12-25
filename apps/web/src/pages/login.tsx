@@ -1,118 +1,58 @@
 import { useState } from "react"
-import { Link, useNavigate } from "react-router-dom"
+import { Link } from "react-router-dom"
+import { AuthHeading } from "@/components/ui/auth-parts"
 import { Button } from "@/components/ui/button"
+import { FormField } from "@/components/ui/form-field"
 import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
 import { PasswordInput } from "@/components/ui/password-input"
-import { useToast } from "@/components/ui/toast"
 import { useAuth } from "@/lib/auth"
-import { ArrowRight } from "lucide-react"
+import { useServerConfig } from "@/lib/hooks"
+import { errorMessage, isValidEmail } from "@/lib/utils"
 
+// Signing in re-renders the guest route, which then sends the user to their inbox.
 export default function LoginPage() {
+  const { login } = useAuth()
+  const { registrationEnabled } = useServerConfig()
   const [email, setEmail] = useState("")
   const [password, setPassword] = useState("")
-  const [errors, setErrors] = useState<Record<string, string>>({})
-  const [loading, setLoading] = useState(false)
-  const { toast } = useToast()
-  const { login } = useAuth()
-  const navigate = useNavigate()
+  const [errors, setErrors] = useState<{ email?: string; password?: string; form?: string }>({})
+  const [saving, setSaving] = useState(false)
 
-  function validate() {
-    const newErrors: Record<string, string> = {}
-    if (!email.trim()) {
-      newErrors.email = "Email is required"
-    } else if (!email.includes("@")) {
-      newErrors.email = "Please enter a valid email address"
+  async function handleSubmit(event: React.FormEvent) {
+    event.preventDefault()
+    const found = {
+      email: isValidEmail(email.trim()) ? undefined : "Enter your email address",
+      password: password ? undefined : "Enter your password",
     }
-    if (!password) {
-      newErrors.password = "Password is required"
-    }
-    return newErrors
-  }
+    setErrors(found)
+    if (found.email || found.password) return
 
-  async function handleSubmit(e: React.FormEvent) {
-    e.preventDefault()
-    const newErrors = validate()
-    setErrors(newErrors)
-    if (Object.keys(newErrors).length > 0) return
-
-    setLoading(true)
+    setSaving(true)
     try {
-      await login(email, password)
-      toast({ type: "success", title: "Welcome back!" })
-      navigate("/dashboard")
+      await login(email.trim(), password)
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Login failed"
-      setErrors({ email: message })
-    } finally {
-      setLoading(false)
+      setErrors({ form: errorMessage(err, "Couldn't sign you in") })
+      setSaving(false)
     }
   }
 
   return (
-    <div className="w-full max-w-sm space-y-6">
-      <div className="text-center">
-        <h1 className="text-2xl font-bold text-foreground">Welcome back</h1>
-        <p className="mt-1 text-sm text-muted-foreground">
-          Sign in to manage your email infrastructure
-        </p>
-      </div>
-
-      <form className="space-y-4" onSubmit={handleSubmit}>
-        <div className="space-y-1.5">
-          <Label htmlFor="email">Email</Label>
-          <Input
-            id="email"
-            type="email"
-            placeholder="you@example.com"
-            className="bg-card"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-          />
-          {errors.email && (
-            <p className="mt-1 text-xs text-status-error">{errors.email}</p>
-          )}
-        </div>
-
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between">
-            <Label htmlFor="password">Password</Label>
-            <Link
-              to="/forgot-password"
-              className="text-xs text-primary hover:underline"
-            >
-              Forgot password?
-            </Link>
-          </div>
-          <PasswordInput
-            id="password"
-            placeholder="Enter your password"
-            className="bg-card"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-          />
-          {errors.password && (
-            <p className="mt-1 text-xs text-status-error">{errors.password}</p>
-          )}
-        </div>
-
-        <Button
-          type="submit"
-          variant="hero"
-          className="w-full"
-          disabled={loading}
-        >
-          {loading ? "Processing..." : "Sign in"}
-          {!loading && <ArrowRight className="ml-2 h-4 w-4" />}
-        </Button>
+    <>
+      <AuthHeading title="Sign in to your mail" />
+      <form className="space-y-5" onSubmit={handleSubmit}>
+        <FormField label="Email" htmlFor="email" error={errors.email}>
+          <Input id="email" type="email" autoComplete="email" autoFocus value={email} onChange={(e) => setEmail(e.target.value)} />
+        </FormField>
+        <FormField label="Password" htmlFor="password" error={errors.password}>
+          <PasswordInput id="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} />
+        </FormField>
+        {errors.form && <p role="alert" className="text-sm text-status-error">{errors.form}</p>}
+        <Button type="submit" className="w-full" disabled={saving}>{saving ? "Signing in..." : "Sign in"}</Button>
       </form>
-
-      <p className="text-center text-sm text-muted-foreground">
-        Don&apos;t have an account?{" "}
-        <Link to="/register" className="font-medium text-primary hover:underline">
-          Sign up
-        </Link>
+      <p className="mt-6 flex flex-wrap justify-between gap-3 text-sm">
+        <Link to="/forgot-password" className="link">Forgot your password?</Link>
+        {registrationEnabled && <Link to="/register" className="link">Create an account</Link>}
       </p>
-    </div>
+    </>
   )
 }

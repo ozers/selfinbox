@@ -1,41 +1,39 @@
 import { Hono } from "hono";
-import type { AppVariables } from "../lib/context.js";
 import bcrypt from "bcryptjs";
-const { hashSync, compareSync } = bcrypt;
-import { createHash, randomBytes } from "node:crypto";
 import { SignJWT } from "jose";
+import type { AppVariables } from "../lib/context.js";
 import sql from "../db.js";
+import { HttpError, readJson } from "../lib/http.js";
+import { deleteStoredObjects, type StoredEmailRef } from "../lib/storage.js";
+import { generateToken, hashToken, HOUR_MS } from "../lib/tokens.js";
+import { track } from "../lib/track.js";
+import { normalizeEmail } from "../lib/validate.js";
 import { authMiddleware, getJwtSecret } from "../middleware/auth.js";
 import { rateLimit } from "../middleware/rate-limit.js";
-import { sendEmail, verifyEmailBody, resetPasswordBody } from "../lib/send-email.js";
 import { serializeUser } from "../serializers.js";
-import { track } from "../lib/track.js";
+import { releaseIdentity } from "../services/domains.js";
+import { sendPasswordResetMail, sendVerificationMail } from "../services/system-mail.js";
 
 const auth = new Hono<{ Variables: AppVariables }>();
 
-// Bcrypt cost. OWASP 2026 baseline is 12; the prior value (10) is crackable
-// on commodity GPUs in hours if a hash dump leaks. Cost 12 ≈ 4x slower hash
-// per login (~250ms on modern CPU) — acceptable for a self-host workload.
 const BCRYPT_COST = 12;
 const MIN_PASSWORD_LEN = 8;
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const MAX_NAME_LEN = 200;
+// Compared against when the account doesn't exist, so response time doesn't
+// reveal which emails are registered.
+const DUMMY_HASH = bcrypt.hashSync("no-such-account", BCRYPT_COST);
 
-// Rate limits, tuned for single-user self-host. Brute-force / credential-
-// stuffing protection on the public endpoints; email-bombing protection on
-// the ones that send mail. Buckets are per-IP, per-route (separate scopes
-// so /login traffic doesn't consume /forgot-password budget).
-const MIN = 60_000;
-const HOUR = 60 * MIN;
-const loginLimit            = rateLimit({ windowMs: 15 * MIN, max: 8  });
-const registerLimit         = rateLimit({ windowMs: HOUR,     max: 5  });
-const passwordResetLimit    = rateLimit({ windowMs: HOUR,     max: 5  });
-const verifyEmailLimit      = rateLimit({ windowMs: 15 * MIN, max: 20 });
-const resendVerifyLimit     = rateLimit({ windowMs: HOUR,     max: 3  });
+const QUARTER_HOUR_MS = HOUR_MS / 4;
+const loginLimit = rateLimit({ scope: "login", windowMs: QUARTER_HOUR_MS, max: 8 });
+const registerLimit = rateLimit({ scope: "register", windowMs: HOUR_MS, max: 5 });
+const forgotLimit = rateLimit({ scope: "forgot-password", windowMs: HOUR_MS, max: 5 });
+const resetLimit = rateLimit({ scope: "reset-password", windowMs: HOUR_MS, max: 10 });
+const verifyEmailLimit = rateLimit({ scope: "verify-email", windowMs: QUARTER_HOUR_MS, max: 20 });
+const resendVerifyLimit = rateLimit({ scope: "resend-verification", windowMs: HOUR_MS, max: 3, key: (c) => c.get("userId") });
+// A stolen session must not be able to brute-force the password behind it.
+const passwordCheckLimit = rateLimit({ scope: "password-check", windowMs: QUARTER_HOUR_MS, max: 10, key: (c) => c.get("userId") });
 
-async function createToken(userId: string, tokenVersion: number) {
-  // `ver` is compared in authMiddleware against users.token_version. Bumping
-  // the column on any credential-rotation event invalidates every existing
-  // JWT for that user, so a stolen token cannot outlive the user's recovery.
+function createSessionToken(userId: string, tokenVersion: number): Promise<string> {
   return new SignJWT({ sub: userId, ver: tokenVersion })
     .setProtectedHeader({ alg: "HS256" })
     .setIssuedAt()
@@ -43,345 +41,216 @@ async function createToken(userId: string, tokenVersion: number) {
     .sign(getJwtSecret());
 }
 
-function generateEmailToken() {
-  const raw = randomBytes(32).toString("hex");
-  const hash = createHash("sha256").update(raw).digest("hex");
-  return { raw, hash };
+function requirePassword(value: unknown): string {
+  if (typeof value !== "string") throw new HttpError(400, "Password is required");
+  if (value.length < MIN_PASSWORD_LEN) throw new HttpError(400, `Password must be at least ${MIN_PASSWORD_LEN} characters`);
+  if (value.length > 256) throw new HttpError(400, "Password is too long");
+  return value;
 }
 
-function validatePassword(pw: unknown): string | null {
-  if (typeof pw !== "string") return "Password is required";
-  if (pw.length < MIN_PASSWORD_LEN) return `Password must be at least ${MIN_PASSWORD_LEN} characters`;
-  if (pw.length > 256) return "Password is too long";
-  return null;
+function requireEmail(value: unknown): string {
+  const email = normalizeEmail(value);
+  if (!email) throw new HttpError(400, "Invalid email address");
+  return email;
 }
 
-function validateEmail(email: unknown): string | null {
-  if (typeof email !== "string" || !EMAIL_RE.test(email) || email.length > 254) {
-    return "Invalid email address";
-  }
-  return null;
+function requireName(value: unknown): string {
+  const name = typeof value === "string" ? value.trim() : "";
+  if (!name || name.length > MAX_NAME_LEN) throw new HttpError(400, "Name is required");
+  return name;
 }
 
-// POST /api/auth/register
-auth.post("/register", registerLimit, async (c) => {
-  if (process.env.REGISTRATION_ENABLED !== "true") {
-    return c.json({ error: "Registration is currently closed." }, 403);
-  }
-
-  const body = await c.req.json();
-  const { name, email, password } = body;
-
-  if (!name || typeof name !== "string" || name.length > 200) {
-    return c.json({ error: "Name is required" }, 400);
-  }
-  const emailErr = validateEmail(email);
-  if (emailErr) return c.json({ error: emailErr }, 400);
-  const pwErr = validatePassword(password);
-  if (pwErr) return c.json({ error: pwErr }, 400);
-
-  const normalizedEmail = (email as string).toLowerCase().trim();
-  const [existing] = await sql`SELECT id FROM users WHERE email = ${normalizedEmail}`;
-  if (existing) {
-    // Equalize work so timing doesn't reveal the existence branch. We still
-    // return 409 here for self-host operator UX (registration is gated by
-    // REGISTRATION_ENABLED), but the path takes ~the same time as success.
-    hashSync(password, BCRYPT_COST);
-    return c.json({ error: "Email already registered" }, 409);
-  }
-
-  const id = crypto.randomUUID();
-  const passwordHash = hashSync(password, BCRYPT_COST);
-
-  await sql`INSERT INTO users (id, name, email, password_hash) VALUES (${id}, ${name}, ${normalizedEmail}, ${passwordHash})`;
-
-  track("signup", { method: "password" }, id);
-
-  const { raw, hash } = generateEmailToken();
-  const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
-  await sql`
-    INSERT INTO email_tokens (id, user_id, token_hash, type, expires_at)
-    VALUES (${crypto.randomUUID()}, ${id}, ${hash}, 'verify', ${expiresAt})
-  `;
-
-  sendEmail(normalizedEmail, "Verify your account", verifyEmailBody(raw)).catch((err) =>
-    console.error("[auth/register] verify email send failed:", err?.message ?? err),
-  );
-
-  const [user] = await sql`
-    SELECT id, name, email, email_verified_at, suspended_at, created_at FROM users WHERE id = ${id}
-  `;
-
-  const token = await createToken(id, 0);
-  return c.json({ token, user: serializeUser(user) }, 201);
-});
-
-// POST /api/auth/login
-auth.post("/login", loginLimit, async (c) => {
-  const body = await c.req.json();
-  const { email, password } = body;
-
-  if (!email || !password) {
-    return c.json({ error: "Email and password are required" }, 400);
-  }
-
-  const normalizedEmail = String(email).toLowerCase().trim();
-  const [row] = await sql`SELECT * FROM users WHERE email = ${normalizedEmail}`;
-
-  if (!row || !compareSync(password, row.password_hash)) {
-    return c.json({ error: "Invalid email or password" }, 401);
-  }
-
-  const token = await createToken(row.id, row.token_version ?? 0);
-  return c.json({ token, user: serializeUser(row) });
-});
-
-// GET /api/auth/me
-auth.get("/me", authMiddleware, (c) => {
-  const user = c.get("user");
-  return c.json(serializeUser(user));
-});
-
-// PUT /api/auth/me
-auth.put("/me", authMiddleware, async (c) => {
-  const userId = c.get("userId");
-  const current = c.get("user") as any;
-  const body = await c.req.json();
-  const { name, email, currentPassword } = body;
-
-  if (!name && !email) {
-    return c.json({ error: "Name or email is required" }, 400);
-  }
-
-  let normalizedEmail: string | null = null;
-  if (email) {
-    const emailErr = validateEmail(email);
-    if (emailErr) return c.json({ error: emailErr }, 400);
-    normalizedEmail = String(email).toLowerCase().trim();
-    const [existing] = await sql`SELECT id FROM users WHERE email = ${normalizedEmail} AND id != ${userId}`;
-    if (existing) {
-      return c.json({ error: "Email already in use" }, 409);
-    }
-  }
-
-  // If the email is changing, the new address has not been verified.
-  // Wipe the verification timestamp and trigger a fresh verify-email send,
-  // otherwise an attacker who took over an existing verified account could
-  // pivot the "verified" status onto a brand-new attacker-controlled inbox.
-  const emailChanged = normalizedEmail !== null && normalizedEmail !== current.email;
-
-  // Require the current password to move the recovery email. Without this,
-  // a single stolen JWT is enough to rebind the account to an attacker
-  // inbox and lock the legitimate owner out via /forgot-password.
-  if (emailChanged) {
-    if (!currentPassword || typeof currentPassword !== "string") {
-      return c.json({ error: "Current password is required to change email" }, 400);
-    }
-    const [row] = await sql`SELECT password_hash FROM users WHERE id = ${userId}`;
-    if (!row || !compareSync(currentPassword, row.password_hash)) {
-      return c.json({ error: "Current password is incorrect" }, 401);
-    }
-  }
-
-  if (name && normalizedEmail && emailChanged) {
-    await sql`UPDATE users SET name = ${name}, email = ${normalizedEmail}, email_verified_at = NULL, token_version = token_version + 1 WHERE id = ${userId}`;
-  } else if (name && normalizedEmail) {
-    await sql`UPDATE users SET name = ${name}, email = ${normalizedEmail} WHERE id = ${userId}`;
-  } else if (name) {
-    await sql`UPDATE users SET name = ${name} WHERE id = ${userId}`;
-  } else if (normalizedEmail && emailChanged) {
-    await sql`UPDATE users SET email = ${normalizedEmail}, email_verified_at = NULL, token_version = token_version + 1 WHERE id = ${userId}`;
-  } else if (normalizedEmail) {
-    await sql`UPDATE users SET email = ${normalizedEmail} WHERE id = ${userId}`;
-  }
-
-  if (emailChanged && normalizedEmail) {
-    // Re-mint the caller's JWT keyed to the bumped token_version so the
-    // browser doesn't 401 on its next request. The bump itself is part of
-    // the UPDATE statements above.
-    const [vrow] = await sql`SELECT token_version FROM users WHERE id = ${userId}`;
-    const refreshed = await createToken(userId, vrow.token_version);
-    c.header("X-New-Token", refreshed);
-
-    await sql`DELETE FROM email_tokens WHERE user_id = ${userId} AND type = 'verify'`;
-    const { raw, hash } = generateEmailToken();
-    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
-    await sql`
-      INSERT INTO email_tokens (id, user_id, token_hash, type, expires_at)
-      VALUES (${crypto.randomUUID()}, ${userId}, ${hash}, 'verify', ${expiresAt})
-    `;
-    sendEmail(normalizedEmail, "Verify your new email", verifyEmailBody(raw)).catch((err) =>
-      console.error("[auth/me] verify email send failed:", err?.message ?? err),
-    );
-  }
-
-  const [user] = await sql`
-    SELECT id, name, email, email_verified_at, suspended_at, created_at FROM users WHERE id = ${userId}
-  `;
-
-  return c.json(serializeUser(user));
-});
-
-// PUT /api/auth/password
-auth.put("/password", authMiddleware, async (c) => {
-  const userId = c.get("userId");
-  const body = await c.req.json();
-  const { currentPassword, newPassword } = body;
-
-  if (!currentPassword || !newPassword) {
-    return c.json({ error: "Current password and new password are required" }, 400);
-  }
-  const pwErr = validatePassword(newPassword);
-  if (pwErr) return c.json({ error: pwErr }, 400);
-
+/** Re-authenticate a signed-in user. 400, not 401: the session itself is still valid. */
+async function requireCurrentPassword(userId: string, password: unknown): Promise<void> {
+  if (typeof password !== "string" || !password) throw new HttpError(400, "Current password is required");
   const [row] = await sql`SELECT password_hash FROM users WHERE id = ${userId}`;
+  if (!row || !(await bcrypt.compare(password, row.password_hash))) {
+    throw new HttpError(400, "Current password is incorrect");
+  }
+}
 
-  if (!compareSync(currentPassword, row.password_hash)) {
-    return c.json({ error: "Current password is incorrect" }, 401);
+/** Issue a single-use token, replacing any earlier one of the same type. */
+async function issueEmailToken(userId: string, type: "verify" | "reset", ttlMs: number): Promise<string> {
+  const { raw, hash } = generateToken();
+  await sql.begin(async (tx) => {
+    await tx`DELETE FROM email_tokens WHERE user_id = ${userId} AND type = ${type}`;
+    await tx`
+      INSERT INTO email_tokens (id, user_id, token_hash, type, expires_at)
+      VALUES (${crypto.randomUUID()}, ${userId}, ${hash}, ${type}, ${new Date(Date.now() + ttlMs)})
+    `;
+  });
+  return raw;
+}
+
+async function startEmailVerification(userId: string, email: string): Promise<void> {
+  await sendVerificationMail(email, await issueEmailToken(userId, "verify", 24 * HOUR_MS));
+}
+
+function logMailFailure(context: string) {
+  return (err: Error) => console.error(`[auth] ${context} mail failed:`, err.message);
+}
+
+const registrationEnabled = () => process.env.REGISTRATION_ENABLED === "true";
+
+// Lets the login page offer sign-up only where it works.
+auth.get("/config", (c) => c.json({ registrationEnabled: registrationEnabled() }));
+
+auth.post("/register", registerLimit, async (c) => {
+  if (!registrationEnabled()) {
+    throw new HttpError(403, "Registration is currently closed.");
+  }
+  const body = await readJson(c);
+  const name = requireName(body.name);
+  const email = requireEmail(body.email);
+  const passwordHash = await bcrypt.hash(requirePassword(body.password), BCRYPT_COST);
+
+  const [user] = await sql`
+    INSERT INTO users (id, name, email, password_hash, is_operator)
+    VALUES (${crypto.randomUUID()}, ${name}, ${email}, ${passwordHash}, NOT EXISTS (SELECT 1 FROM users))
+    ON CONFLICT (email) DO NOTHING
+    RETURNING *
+  `;
+  if (!user) throw new HttpError(409, "Email already registered");
+
+  track("signup", { method: "password" }, user.id);
+  // Not awaited: the account exists either way, and the app offers a resend.
+  startEmailVerification(user.id, email).catch(logMailFailure("verification"));
+  return c.json({ token: await createSessionToken(user.id, user.token_version), user: serializeUser(user) }, 201);
+});
+
+auth.post("/login", loginLimit, async (c) => {
+  const { email, password } = await readJson(c);
+  if (typeof email !== "string" || typeof password !== "string" || !email || !password) {
+    throw new HttpError(400, "Email and password are required");
+  }
+  // Compared case-insensitively: create-user.mjs used to store addresses as typed.
+  const [user] = await sql`SELECT * FROM users WHERE LOWER(email) = ${email.trim().toLowerCase()}`;
+  const valid = await bcrypt.compare(password, user?.password_hash ?? DUMMY_HASH);
+  if (!user || !valid) throw new HttpError(401, "Invalid email or password");
+  return c.json({ token: await createSessionToken(user.id, user.token_version), user: serializeUser(user) });
+});
+
+auth.get("/me", authMiddleware, (c) => c.json(serializeUser(c.get("user"))));
+
+auth.put("/me", authMiddleware, passwordCheckLimit, async (c) => {
+  const user = c.get("user");
+  const body = await readJson(c);
+  const name = body.name === undefined ? user.name : requireName(body.name);
+  const email = body.email === undefined ? user.email : requireEmail(body.email);
+
+  if (email === user.email.toLowerCase()) {
+    const [updated] = await sql`UPDATE users SET name = ${name} WHERE id = ${user.id} RETURNING *`;
+    return c.json(serializeUser(updated));
   }
 
-  // Bump token_version so any sibling sessions (other devices, leaked
-  // tokens) are forced to re-authenticate after a password change. The
-  // caller's own JWT becomes invalid too — re-mint a fresh one keyed to
-  // the new version and hand it back via X-New-Token so the client can
-  // swap without bouncing through /login.
+  // The email is the recovery channel. A stolen session alone must not be
+  // enough to move it and lock the owner out.
+  await requireCurrentPassword(user.id, body.currentPassword);
+  const [taken] = await sql`SELECT 1 FROM users WHERE LOWER(email) = ${email} AND id != ${user.id}`;
+  if (taken) throw new HttpError(409, "Email already in use");
+
   const [updated] = await sql`
-    UPDATE users SET password_hash = ${hashSync(newPassword, BCRYPT_COST)}, token_version = token_version + 1
-    WHERE id = ${userId}
-    RETURNING token_version
+    UPDATE users SET name = ${name}, email = ${email}, email_verified_at = NULL, token_version = token_version + 1
+    WHERE id = ${user.id} RETURNING *
   `;
-  const newToken = await createToken(userId, updated.token_version);
-  c.header("X-New-Token", newToken);
+  c.header("X-New-Token", await createSessionToken(user.id, updated!.token_version));
+  startEmailVerification(user.id, email).catch(logMailFailure("verification"));
+  return c.json(serializeUser(updated));
+});
+
+auth.put("/password", authMiddleware, passwordCheckLimit, async (c) => {
+  const userId = c.get("userId");
+  const body = await readJson(c);
+  const newPassword = requirePassword(body.newPassword);
+  await requireCurrentPassword(userId, body.currentPassword);
+
+  // Signs out every other session; this one continues with the new token.
+  const [updated] = await sql`
+    UPDATE users SET password_hash = ${await bcrypt.hash(newPassword, BCRYPT_COST)}, token_version = token_version + 1
+    WHERE id = ${userId} RETURNING token_version
+  `;
+  c.header("X-New-Token", await createSessionToken(userId, updated!.token_version));
   return c.json({ message: "Password updated" });
 });
 
-// DELETE /api/auth/me
-auth.delete("/me", authMiddleware, async (c) => {
+auth.delete("/me", authMiddleware, passwordCheckLimit, async (c) => {
   const userId = c.get("userId");
+  await requireCurrentPassword(userId, (await readJson(c)).currentPassword);
 
-  // Atomic delete. Without a transaction a partial failure could leave
-  // emails / domains pointing at a deleted user_id, breaking FK invariants
-  // and orphaning data the user expected to be removed.
-  await sql.begin(async (tx) => {
-    await tx`DELETE FROM emails WHERE user_id = ${userId}`;
-    await tx`DELETE FROM domains WHERE user_id = ${userId}`;
+  const { emails, domains } = await sql.begin(async (tx) => {
+    const emails = await tx<StoredEmailRef[]>`
+      DELETE FROM emails WHERE user_id = ${userId} RETURNING id, user_id, s3_key, attachments_meta
+    `;
+    const domains = await tx`DELETE FROM domains WHERE user_id = ${userId} RETURNING domain, status`;
     await tx`DELETE FROM users WHERE id = ${userId}`;
+    return { emails: [...emails], domains: [...domains] };
   });
-
+  for (const domain of domains) await releaseIdentity(domain as any);
+  void deleteStoredObjects(emails).catch((err) => console.error("[auth] S3 cleanup failed:", err));
   return c.json({ message: "Account deleted" });
 });
 
-// POST /api/auth/forgot-password
-auth.post("/forgot-password", passwordResetLimit, async (c) => {
-  const body = await c.req.json();
-  const { email } = body;
-
-  if (!email) return c.json({ error: "Email is required" }, 400);
-
-  const normalizedEmail = String(email).toLowerCase().trim();
-  const [user] = await sql`SELECT id FROM users WHERE email = ${normalizedEmail}`;
-
-  // Always return 200 to avoid leaking whether email exists
+auth.post("/forgot-password", forgotLimit, async (c) => {
+  const email = requireEmail((await readJson(c)).email);
+  const [user] = await sql`SELECT id, email FROM users WHERE LOWER(email) = ${email}`;
   if (user) {
-    const { raw, hash } = generateEmailToken();
-    const expiresAt = new Date(Date.now() + 60 * 60 * 1000);
-
-    await sql`DELETE FROM email_tokens WHERE user_id = ${user.id} AND type = 'reset'`;
-    await sql`
-      INSERT INTO email_tokens (id, user_id, token_hash, type, expires_at)
-      VALUES (${crypto.randomUUID()}, ${user.id}, ${hash}, 'reset', ${expiresAt})
-    `;
-
-    sendEmail(normalizedEmail, "Reset your password", resetPasswordBody(raw)).catch((err) =>
-      console.error("[auth/forgot] reset email send failed:", err?.message ?? err),
-    );
+    issueEmailToken(user.id, "reset", HOUR_MS)
+      .then((token) => sendPasswordResetMail(user.email, token))
+      .catch(logMailFailure("password reset"));
   }
-
+  // Same answer either way, so this can't be used to probe for accounts.
   return c.json({ message: "If an account exists, a reset link has been sent." });
 });
 
-// POST /api/auth/reset-password
-auth.post("/reset-password", passwordResetLimit, async (c) => {
-  const body = await c.req.json();
-  const { token, newPassword } = body;
+auth.post("/reset-password", resetLimit, async (c) => {
+  const { token, newPassword } = await readJson(c);
+  if (typeof token !== "string" || !token) throw new HttpError(400, "Token is required");
+  const passwordHash = await bcrypt.hash(requirePassword(newPassword), BCRYPT_COST);
 
-  if (!token || !newPassword) {
-    return c.json({ error: "Token and new password are required" }, 400);
-  }
-  const pwErr = validatePassword(newPassword);
-  if (pwErr) return c.json({ error: pwErr }, 400);
-
-  const tokenHash = createHash("sha256").update(token).digest("hex");
-  const [record] = await sql`
-    SELECT * FROM email_tokens WHERE token_hash = ${tokenHash} AND type = 'reset' AND used_at IS NULL
-  `;
-
-  if (!record) return c.json({ error: "Invalid or expired token" }, 400);
-  if (new Date(record.expires_at) < new Date()) {
-    return c.json({ error: "Token has expired" }, 400);
-  }
-
-  await sql.begin(async (tx) => {
-    // Bump token_version inside the same transaction so any JWT issued
-    // before the reset is rejected by authMiddleware after the password
-    // changes — closes the "stolen token survives the reset" hole.
-    await tx`UPDATE users SET password_hash = ${hashSync(newPassword, BCRYPT_COST)}, token_version = token_version + 1 WHERE id = ${record.user_id}`;
-    await tx`UPDATE email_tokens SET used_at = NOW() WHERE id = ${record.id}`;
+  const done = await sql.begin(async (tx) => {
+    const userId = await consumeEmailToken(tx, token, "reset");
+    if (!userId) return false;
+    await tx`UPDATE users SET password_hash = ${passwordHash}, token_version = token_version + 1 WHERE id = ${userId}`;
+    return true;
   });
-
+  if (!done) throw new HttpError(400, "This reset link is invalid or has expired.");
   return c.json({ message: "Password reset successfully" });
 });
 
-// GET /api/auth/verify-email?token=...
-auth.get("/verify-email", verifyEmailLimit, async (c) => {
-  const token = c.req.query("token");
-  if (!token) return c.json({ error: "Token is required" }, 400);
+auth.post("/verify-email", verifyEmailLimit, async (c) => {
+  const { token } = await readJson(c);
+  if (typeof token !== "string" || !token) throw new HttpError(400, "Token is required");
 
-  const tokenHash = createHash("sha256").update(token).digest("hex");
-  const [record] = await sql`
-    SELECT * FROM email_tokens WHERE token_hash = ${tokenHash} AND type = 'verify' AND used_at IS NULL
-  `;
-
-  if (!record) return c.json({ error: "Invalid or expired token" }, 400);
-  if (new Date(record.expires_at) < new Date()) {
-    return c.json({ error: "Token has expired" }, 400);
-  }
-
-  await sql.begin(async (tx) => {
-    await tx`UPDATE users SET email_verified_at = NOW() WHERE id = ${record.user_id}`;
-    await tx`UPDATE email_tokens SET used_at = NOW() WHERE id = ${record.id}`;
+  const done = await sql.begin(async (tx) => {
+    const userId = await consumeEmailToken(tx, token, "verify");
+    if (!userId) return false;
+    await tx`UPDATE users SET email_verified_at = NOW() WHERE id = ${userId}`;
+    return true;
   });
-
+  if (!done) throw new HttpError(400, "This verification link is invalid or has expired.");
   return c.json({ message: "Email verified" });
 });
 
-// POST /api/auth/resend-verification
-auth.post("/resend-verification", authMiddleware, resendVerifyLimit, async (c) => {
-  const userId = c.get("userId");
-  const user = c.get("user") as any;
-
-  if (user.email_verified_at) {
-    return c.json({ error: "Email already verified" }, 400);
-  }
-
-  await sql`DELETE FROM email_tokens WHERE user_id = ${userId} AND type = 'verify'`;
-
-  const { raw, hash } = generateEmailToken();
-  const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
-  await sql`
-    INSERT INTO email_tokens (id, user_id, token_hash, type, expires_at)
-    VALUES (${crypto.randomUUID()}, ${userId}, ${hash}, 'verify', ${expiresAt})
+/** Atomically mark a token used, so two concurrent requests can't both spend it. */
+async function consumeEmailToken(tx: any, token: string, type: string): Promise<string | null> {
+  const [record] = await tx`
+    UPDATE email_tokens SET used_at = NOW()
+    WHERE token_hash = ${hashToken(token)} AND type = ${type} AND used_at IS NULL AND expires_at > NOW()
+    RETURNING user_id
   `;
+  return record?.user_id ?? null;
+}
 
-  // Awaited, unlike the other system mails: the user is waiting on this one and
-  // the response tells them it was sent, so a failure has to reach them.
+auth.post("/resend-verification", authMiddleware, resendVerifyLimit, async (c) => {
+  const user = c.get("user");
+  if (user.email_verified_at) throw new HttpError(400, "Email already verified");
+  // Awaited, unlike the other system mails: the user is waiting on this one.
   try {
-    await sendEmail(user.email, "Verify your account", verifyEmailBody(raw));
-  } catch (err: any) {
-    console.error("[auth/resend] verify email send failed:", err?.message ?? err);
-    return c.json({ error: "Couldn't send the verification email. Check that FROM_EMAIL is verified in SES." }, 502);
+    await startEmailVerification(user.id, user.email);
+  } catch (err) {
+    logMailFailure("verification")(err as Error);
+    throw new HttpError(502, "Couldn't send the verification email. Check that FROM_EMAIL is verified in SES.");
   }
-
   return c.json({ message: "Verification email sent" });
 });
 

@@ -14,11 +14,11 @@ const CLAMAV_PORT = parseInt(process.env.CLAMAV_PORT || "3310", 10);
 const CLAMAV_TIMEOUT_MS = parseInt(process.env.CLAMAV_TIMEOUT_MS || "10000", 10);
 const CLAMAV_CHUNK_SIZE = 64 * 1024;
 
-export function isClamavEnabled(): boolean {
+function isClamavEnabled(): boolean {
   return CLAMAV_HOST.length > 0;
 }
 
-export type ClamavVerdict =
+type ClamavVerdict =
   | { status: "clean" }
   | { status: "infected"; signature: string }
   | { status: "error"; message: string };
@@ -30,9 +30,7 @@ export type ClamavVerdict =
  * per their policy; this module is conservative and does not block delivery
  * on its own).
  */
-export async function scanBuffer(buffer: Buffer): Promise<ClamavVerdict> {
-  if (!isClamavEnabled()) return { status: "clean" };
-
+async function scanBuffer(buffer: Buffer): Promise<ClamavVerdict> {
   return new Promise<ClamavVerdict>((resolve) => {
     const socket = new net.Socket();
     let response = "";
@@ -51,7 +49,8 @@ export async function scanBuffer(buffer: Buffer): Promise<ClamavVerdict> {
     socket.on("data", (chunk) => { response += chunk.toString("utf8"); });
     socket.on("close", () => {
       if (settled) return;
-      const line = response.trim();
+      // clamd ends replies to z-prefixed commands with NUL, which trim() keeps.
+      const line = response.replaceAll("\0", "").trim();
       if (line.endsWith("OK")) return settle({ status: "clean" });
       if (line.endsWith("FOUND")) {
         const m = line.match(/:\s*(.+?)\s+FOUND/);

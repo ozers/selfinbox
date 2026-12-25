@@ -48,7 +48,8 @@ export interface SnsMessage {
   [key: string]: unknown;
 }
 
-function isAwsCertUrl(rawUrl: string): boolean {
+/** Host check for both the signing certificate and the SubscribeURL (SSRF guard). */
+export function isAwsSnsUrl(rawUrl: string): boolean {
   try {
     const u = new URL(rawUrl);
     if (u.protocol !== "https:") return false;
@@ -99,7 +100,7 @@ function buildStringToSign(msg: SnsMessage): string {
 
 export async function verifySnsMessage(msg: SnsMessage): Promise<void> {
   if (!msg || typeof msg !== "object") throw new Error("Invalid SNS payload");
-  if (!msg.SigningCertURL || !isAwsCertUrl(msg.SigningCertURL)) {
+  if (!msg.SigningCertURL || !isAwsSnsUrl(msg.SigningCertURL)) {
     throw new Error("Invalid SigningCertURL");
   }
   if (!msg.Signature) throw new Error("Missing Signature");
@@ -123,14 +124,4 @@ export async function verifySnsMessage(msg: SnsMessage): Promise<void> {
 
   const ok = crypto.createVerify(algo).update(stringToSign, "utf8").verify(pem, signature);
   if (!ok) throw new Error("SNS signature verification failed");
-}
-
-export function isAllowedSubscribeUrl(rawUrl: string): boolean {
-  try {
-    const u = new URL(rawUrl);
-    if (u.protocol !== "https:") return false;
-    return /^sns(\.[a-z0-9-]+)?\.amazonaws\.com(?:\.cn)?$/i.test(u.hostname);
-  } catch {
-    return false;
-  }
 }

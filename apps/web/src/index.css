@@ -1,171 +1,166 @@
 @import "tailwindcss";
 
-/* The app toggles a `.dark` class on <html> (see lib/theme.tsx); colors come
-   from the CSS variables below. Point Tailwind's `dark:` variant at that class
-   too (it defaults to prefers-color-scheme in v4) so class-driven dark styles
-   — e.g. the theme-swapped landing screenshots — follow the chosen theme. */
+/* The app toggles a `.dark` class on <html> (see lib/theme.tsx); point Tailwind's
+   `dark:` variant at it instead of prefers-color-scheme. */
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  --font-sans: "IBM Plex Sans", system-ui, -apple-system, sans-serif;
+  --font-sans: "Archivo Variable", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, monospace;
-  /* Display serif — landing headlines and editorial accents only. */
-  --font-display: "Instrument Serif", Georgia, serif;
 
   --color-background: var(--bg);
   --color-foreground: var(--fg);
+  /* Sidebar and other surfaces that sit behind the content. */
+  --color-panel: var(--panel);
   --color-card: var(--card);
-  --color-card-foreground: var(--card-fg);
   --color-border: var(--border-color);
   --color-muted: var(--muted);
   --color-muted-foreground: var(--muted-fg);
   --color-primary: var(--primary);
   --color-primary-foreground: var(--primary-fg);
-  --color-secondary: var(--secondary);
-  --color-secondary-foreground: var(--secondary-fg);
   --color-destructive: var(--destructive);
-  --color-accent: var(--accent);
-  /* Airmail red — brand accent for stripes and stamps, NOT for errors. */
-  --color-stamp: var(--stamp);
+  /* Post yellow: the brand field, the compose button and the open email. Never
+     used for text or thin marks, where it can't be read on white. */
+  --color-signal: #ffd400;
+  --color-signal-foreground: #161616;
+  --color-selected: var(--selected);
 
   --color-status-active: var(--status-active);
   --color-status-pending: var(--status-pending);
   --color-status-error: var(--status-error);
 }
 
-/* Palette: cool neutral surfaces with saturated accents (shared with the
-   Tessera scheme). The previous warm near-neutral ramp desaturated every
-   accent sitting on it, which is what read as dusty — especially in dark.
-   Every value below clears 4.5:1 against the surface it's used on. */
-
-/* ── Light: cool paper ─────────────────────────────────────────────── */
+/* Black, white and post yellow. Every text colour below clears 4.5:1 on the
+   surfaces it's used on. */
 :root {
-  --bg: #f8f9fb;
-  --fg: #181b20;
+  color-scheme: light;
+  --bg: #ffffff;
+  --fg: #161616;
+  --panel: #f3f3f1;
   --card: #ffffff;
-  --card-fg: #181b20;
-  --border-color: #dbdde3;
-  --muted: #edeff3;
-  --muted-fg: #4f545e;
-  /* Deepened one step from the scheme's #2a78d6 so white button text clears AA. */
-  --primary: #2166c9;
+  --border-color: #dededa;
+  --muted: #ebebe8;
+  --muted-fg: #595957;
+  --primary: #161616;
   --primary-fg: #ffffff;
-  --secondary: #edeff3;
-  --secondary-fg: #181b20;
-  --destructive: #c0392f;
-  --accent: #007b92;
-  /* Stripes and stamps are decorative, so this keeps the brighter red. */
-  --stamp: #e34948;
+  --destructive: #bf2b1f;
+  --selected: #ffec8c;
 
-  --status-active: #157a45;
-  --status-pending: #8a6100;
-  --status-error: #c0392f;
+  --status-active: #14713f;
+  --status-pending: #855600;
+  --status-error: #bf2b1f;
 
-  /* Categorical set — used to tell domains apart in mixed lists (see
-     `domainColorMap` in lib/utils.ts). Each value is a step off the shared
-     scheme's column so 10px text on a 12% tint of itself clears 4.5:1.
-     Ordered by hue distance, not by the source column order: domains take
-     these slots in sequence, so neighbours have to stay apart at badge size —
-     the two greens sit at 3 and 8 rather than 3 and 6. */
-  --series-1: #246abd;
-  --series-2: #b64112;
-  --series-3: #127853;
-  --series-4: #c4225f;
+  /* Tells domains apart in mixed lists (see `domainColorMap` in lib/utils.ts).
+     Ordered by hue distance: domains take these slots in sequence. */
+  --series-1: #1f5fae;
+  --series-2: #a63a0e;
+  --series-3: #0f6b49;
+  --series-4: #b01c53;
   --series-5: #4a3aa7;
-  --series-6: #8f6100;
-  --series-7: #ca201f;
-  --series-8: #007900;
+  --series-6: #7d5400;
+  --series-7: #b81c1b;
+  --series-8: #086d08;
 }
 
-/* ── Dark: near-black cool neutrals, accents carry the colour ──────── */
 .dark {
-  --bg: #0b0c0f;
-  --fg: #e9ebef;
-  --card: #141619;
-  --card-fg: #e9ebef;
-  --border-color: #282b31;
-  --muted: #191b1f;
-  --muted-fg: #a2a6ae;
-  --primary: #3987e5;
-  --primary-fg: #0b0c0f;
-  --secondary: #191b1f;
-  --secondary-fg: #e9ebef;
-  --destructive: #e66767;
-  --accent: #00bcc5;
-  --stamp: #e66767;
+  color-scheme: dark;
+  --bg: #181818;
+  --fg: #f0f0ed;
+  --panel: #101010;
+  --card: #202020;
+  --border-color: #353533;
+  --muted: #2a2a29;
+  --muted-fg: #aaaaa5;
+  --primary: #f0f0ed;
+  --primary-fg: #161616;
+  --destructive: #ff8175;
+  --selected: #45390a;
 
-  --status-active: #46c07a;
-  --status-pending: #c98500;
-  --status-error: #e66767;
+  --status-active: #62cd90;
+  --status-pending: #e2ab3f;
+  --status-error: #ff8175;
 
-  --series-1: #448ee6;
-  --series-2: #dd6a3c;
-  --series-3: #199e70;
-  --series-4: #d9638e;
-  --series-5: #9085e9;
-  --series-6: #c98500;
-  --series-7: #e66767;
-  --series-8: #00a200;
+  --series-1: #7db4f5;
+  --series-2: #f0936b;
+  --series-3: #4fc597;
+  --series-4: #f08db0;
+  --series-5: #aca3f5;
+  --series-6: #dfa63a;
+  --series-7: #f58c8c;
+  --series-8: #5cc75c;
 }
 
-* {
-  border-color: var(--border-color);
+@layer base {
+  * {
+    border-color: var(--border-color);
+  }
+
+  body {
+    margin: 0;
+    font-family: var(--font-sans);
+    background-color: var(--bg);
+    color: var(--fg);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  button:not(:disabled),
+  summary,
+  select {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--fg);
+    outline-offset: 2px;
+  }
 }
 
-body {
-  margin: 0;
-  font-family: var(--font-sans);
-  background-color: var(--bg);
-  color: var(--fg);
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
+/* Headings: the same family, set wide and heavy. */
+@utility display {
+  font-stretch: 114%;
+  font-weight: 720;
+  letter-spacing: -0.02em;
+  line-height: 1.08;
+  text-wrap: balance;
 }
 
-/* ── Airmail stripe — the brand mark. A thin band of alternating
-      red/blue diagonal stripes, like the border of an airmail envelope.
-      Use as a 3-4px tall <div> or border element. ─────────────────── */
-.airmail-stripe {
-  background: repeating-linear-gradient(
-    -45deg,
-    var(--stamp) 0 8px,
-    transparent 8px 16px,
-    var(--primary) 16px 24px,
-    transparent 24px 32px
-  );
+@utility link {
+  text-decoration: underline;
+  text-decoration-color: var(--muted-fg);
+  text-underline-offset: 3px;
+  &:hover {
+    text-decoration-color: currentColor;
+    text-decoration-thickness: 2px;
+  }
 }
 
-/* Dotted "ledger paper" texture for landing section backgrounds. */
-.paper-grid {
-  background-image: radial-gradient(
-    color-mix(in srgb, var(--fg) 7%, transparent) 1px,
-    transparent 1px
-  );
-  background-size: 24px 24px;
+dialog::backdrop {
+  background: rgb(0 0 0 / 0.5);
 }
 
-@keyframes status-pulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.4; }
+@keyframes enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
 }
 
-.animate-status-pulse {
-  animation: status-pulse 2s ease-in-out infinite;
+.animate-enter {
+  animation: enter 0.16s ease-out;
 }
 
-/* Visible keyboard focus for native interactive elements that don't carry
-   their own focus styles (icon buttons, nav links, accordion triggers).
-   Mouse users are unaffected — :focus-visible only fires for keyboard nav. */
-a:focus-visible,
-button:focus-visible,
-select:focus-visible,
-[tabindex]:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb, var(--primary) 50%, transparent);
-  border-radius: 0.375rem;
+/* Only slow loads get a spinner; fast ones would just flicker. */
+@keyframes appear {
+  from {
+    opacity: 0;
+  }
 }
 
-/* Respect users who ask for less motion: collapse animations and
-   transitions to near-instant instead of removing behavior outright. */
+.animate-appear-late {
+  animation: appear 0.2s 0.25s backwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

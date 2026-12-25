@@ -1,6 +1,8 @@
 import { createContext, useContext, useEffect, useState, useCallback } from "react"
 import type { User } from "./types"
-import { api, setToken } from "./api"
+import { api, ApiError, getToken, setToken } from "./api"
+import { clearDraft } from "./draft"
+import { Button } from "@/components/ui/button"
 import { useMockEnabled, useMockData } from "@/lib/mock-data"
 
 interface AuthState {
@@ -9,7 +11,7 @@ interface AuthState {
   login: (email: string, password: string) => Promise<void>
   register: (name: string, email: string, password: string) => Promise<void>
   logout: () => void
-  updateUser: (data: Partial<Pick<User, "name" | "email">>) => Promise<void>
+  updateUser: (data: { name?: string; email?: string; currentPassword?: string }) => Promise<void>
   refreshUser: () => Promise<void>
 }
 
@@ -25,26 +27,32 @@ const AuthContext = createContext<AuthState>({
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null)
-  const [loading, setLoading] = useState(true)
+  const [unreachable, setUnreachable] = useState(false)
+  const [loading, setLoading] = useState(() => getToken() !== null)
 
   const refreshUser = useCallback(async () => {
     try {
       const u = await api.get<User>("/auth/me")
       setUser(u)
-    } catch {
-      setUser(null)
-      setToken(null)
+    } catch (err) {
+      // Only a rejected session signs the user out. An API restart or a dropped
+      // connection must not throw the token away.
+      if (err instanceof ApiError && err.status === 401) setUser(null)
     }
   }, [])
 
   useEffect(() => {
-    const token = localStorage.getItem("selfinbox-token")
-    if (token) {
-      refreshUser().finally(() => setLoading(false))
-    } else {
-      setLoading(false)
-    }
-  }, [refreshUser])
+    if (!getToken()) return
+    void api
+      .get<User>("/auth/me")
+      .then(setUser)
+      .catch((err) => {
+        // Anything but a rejected session (which api.ts handles): offer a retry
+        // instead of a login form that would look like being signed out.
+        if (!(err instanceof ApiError && err.status === 401)) setUnreachable(true)
+      })
+      .finally(() => setLoading(false))
+  }, [])
 
   const login = async (email: string, password: string) => {
     const res = await api.post<{ token: string; user: User }>("/auth/login", { email, password })
@@ -61,11 +69,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const logout = () => {
     setToken(null)
     setUser(null)
+    clearDraft()
   }
 
-  const updateUser = async (data: Partial<Pick<User, "name" | "email">>) => {
+  const updateUser = async (data: { name?: string; email?: string; currentPassword?: string }) => {
     const updated = await api.put<User>("/auth/me", data)
     setUser(updated)
+  }
+
+  if (unreachable) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-background px-4 text-center">
+        <p className="text-sm text-foreground">Can't reach the server right now.</p>
+        <Button size="sm" onClick={() => window.location.reload()}>Try again</Button>
+      </div>
+    )
   }
 
   return (

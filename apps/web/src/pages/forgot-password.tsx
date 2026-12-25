@@ -1,99 +1,51 @@
 import { useState } from "react"
 import { Link } from "react-router-dom"
+import { AuthHeading } from "@/components/ui/auth-parts"
 import { Button } from "@/components/ui/button"
+import { FormField } from "@/components/ui/form-field"
 import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
-import { ArrowLeft } from "lucide-react"
 import { api } from "@/lib/api"
+import { errorMessage, isValidEmail } from "@/lib/utils"
 
 export default function ForgotPasswordPage() {
-  const [sent, setSent] = useState(false)
   const [email, setEmail] = useState("")
-  const [errors, setErrors] = useState<Record<string, string>>({})
-  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [state, setState] = useState<"idle" | "sending" | "sent">("idle")
 
-  function validate() {
-    const newErrors: Record<string, string> = {}
-    if (!email.trim()) {
-      newErrors.email = "Email is required"
-    } else if (!email.includes("@")) {
-      newErrors.email = "Please enter a valid email address"
-    }
-    return newErrors
-  }
-
-  async function handleSubmit(e: React.FormEvent) {
-    e.preventDefault()
-    const newErrors = validate()
-    setErrors(newErrors)
-    if (Object.keys(newErrors).length > 0) return
-
-    setLoading(true)
+  async function handleSubmit(event: React.FormEvent) {
+    event.preventDefault()
+    if (!isValidEmail(email.trim())) return setError("Enter your email address")
+    setError(null)
+    setState("sending")
     try {
-      await api.post("/auth/forgot-password", { email })
-      setSent(true)
-    } catch {
-      // Always show success to avoid leaking email existence
-      setSent(true)
-    } finally {
-      setLoading(false)
+      await api.post("/auth/forgot-password", { email: email.trim() })
+      setState("sent")
+    } catch (err) {
+      // The API answers the same whether or not the account exists, so an error
+      // here is a real one (rate limit, network) and safe to show.
+      setError(errorMessage(err, "Couldn't send the reset link"))
+      setState("idle")
     }
   }
 
   return (
-    <div className="w-full max-w-sm space-y-6">
-      {!sent ? (
+    <>
+      {state === "sent" ? (
+        <AuthHeading title="Check your email">
+          If <strong className="break-all text-foreground">{email.trim()}</strong> has an account here, a reset link is on its way. Look in spam too.
+        </AuthHeading>
+      ) : (
         <>
-          <div className="text-center">
-            <h1 className="text-2xl font-bold text-foreground">Reset password</h1>
-            <p className="mt-1 text-sm text-muted-foreground">
-              Enter your email and we&apos;ll send you a reset link.
-            </p>
-          </div>
-
-          <form className="space-y-4" onSubmit={handleSubmit}>
-            <div className="space-y-1.5">
-              <Label htmlFor="email">Email</Label>
-              <Input
-                id="email"
-                type="email"
-                placeholder="you@example.com"
-                className="bg-card"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-              />
-              {errors.email && (
-                <p className="mt-1 text-xs text-status-error">{errors.email}</p>
-              )}
-            </div>
-
-            <Button
-              type="submit"
-              variant="hero"
-              className="w-full"
-              disabled={loading}
-            >
-              {loading ? "Processing..." : "Send Reset Link"}
-            </Button>
+          <AuthHeading title="Reset your password">We'll email you a link to choose a new one.</AuthHeading>
+          <form className="space-y-5" onSubmit={handleSubmit}>
+            <FormField label="Email" htmlFor="email" error={error}>
+              <Input id="email" type="email" autoComplete="email" autoFocus value={email} onChange={(e) => setEmail(e.target.value)} />
+            </FormField>
+            <Button type="submit" className="w-full" disabled={state === "sending"}>{state === "sending" ? "Sending..." : "Send reset link"}</Button>
           </form>
         </>
-      ) : (
-        <div className="rounded-xl border border-border bg-card p-6 text-center">
-          <p className="text-sm text-muted-foreground">
-            If an account exists for{" "}
-            <span className="font-mono text-primary">{email}</span>, you will
-            receive a password reset link shortly.
-          </p>
-        </div>
       )}
-
-      <Link
-        to="/login"
-        className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"
-      >
-        <ArrowLeft className="h-4 w-4" />
-        Back to login
-      </Link>
-    </div>
+      <p className="mt-6 text-sm"><Link to="/login" className="link">Back to sign in</Link></p>
+    </>
   )
 }

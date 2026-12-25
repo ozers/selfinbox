@@ -5,6 +5,7 @@ import path from "node:path";
 import type { Attachment as MailAttachment } from "mailparser";
 import { s3, S3_INBOUND_BUCKET } from "./aws.js";
 import { scanBufferIfEnabled } from "./clamav.js";
+import { stripUnsafeChars } from "./validate.js";
 
 // ── Config (env-overridable; sane defaults for self-hosters) ─────────────────
 
@@ -15,9 +16,9 @@ function envInt(key: string, fallback: number): number {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
-export const MAX_ATTACHMENTS_PER_EMAIL = envInt("ATTACHMENT_MAX_COUNT", 20);
-export const MAX_ATTACHMENT_SIZE_BYTES = envInt("ATTACHMENT_MAX_SIZE_MB", 25) * 1024 * 1024;
-export const MAX_TOTAL_SIZE_BYTES = envInt("ATTACHMENT_MAX_TOTAL_MB", 40) * 1024 * 1024;
+const MAX_ATTACHMENTS_PER_EMAIL = envInt("ATTACHMENT_MAX_COUNT", 20);
+const MAX_ATTACHMENT_SIZE_BYTES = envInt("ATTACHMENT_MAX_SIZE_MB", 25) * 1024 * 1024;
+const MAX_TOTAL_SIZE_BYTES = envInt("ATTACHMENT_MAX_TOTAL_MB", 40) * 1024 * 1024;
 
 // Extensions that ship native code or active content. Default blocklist —
 // override via ATTACHMENT_EXT_BLOCKLIST (comma-separated, leading dot
@@ -42,7 +43,7 @@ const BLOCKLIST = parseBlocklist();
 
 // Active-content MIME types that must never be served inline regardless of
 // whether the extension was on the blocklist.
-const ACTIVE_MIME_PREFIXES = ["text/html", "image/svg", "application/xhtml", "application/javascript", "text/javascript"];
+const ACTIVE_MIME_PREFIXES = ["text/html", "image/svg", "application/xhtml", "application/javascript", "application/x-javascript", "text/javascript"];
 
 // Image types we will allow to render inline (after magic-byte verification).
 export const INLINE_IMAGE_MIMES = new Set([
@@ -62,8 +63,7 @@ export function sanitizeFilename(raw: string | undefined, fallbackIndex: number)
   let s = raw.normalize("NFKC");
   // Strip directory components — `path.basename` handles both / and \ on posix.
   s = path.basename(s.replace(/\\/g, "/"));
-  // Drop control chars + bidi overrides (U+202A..U+202E, U+2066..U+2069).
-  s = s.replace(/[\x00-\x1f\x7f‪-‮⁦-⁩]/g, "");
+  s = stripUnsafeChars(s);
   // Collapse whitespace + trim.
   s = s.replace(/\s+/g, " ").trim();
   // Forbid leading dots (hidden files on unix).
@@ -77,11 +77,20 @@ export function sanitizeFilename(raw: string | undefined, fallbackIndex: number)
   return s || `attachment-${fallbackIndex}`;
 }
 
+// The sender picks the type, and it ends up in HTTP headers. The S3 client
+// throws on characters a header can't carry, which would fail the whole email.
+const MIME_TYPE_RE = /^[a-z0-9!#$&^_.+-]{1,127}\/[a-z0-9!#$&^_.+-]{1,127}$/;
+
+export function normalizeMimeType(raw: string | undefined): string {
+  const type = (raw ?? "").toLowerCase();
+  return MIME_TYPE_RE.test(type) ? type : "application/octet-stream";
+}
+
 function extOf(name: string): string {
   return path.extname(name).slice(1).toLowerCase();
 }
 
-function isActiveMime(mime: string): boolean {
+export function isActiveMime(mime: string): boolean {
   const m = mime.toLowerCase();
   return ACTIVE_MIME_PREFIXES.some((p) => m.startsWith(p));
 }
@@ -108,144 +117,122 @@ export interface AttachmentMeta {
   quarantineReason: string | null;
 }
 
-// ── Main ingest entry point ──────────────────────────────────────────────────
+// ── Ingest ───────────────────────────────────────────────────────────────────
 
-export interface IngestResult {
-  attachments: AttachmentMeta[];
-  hasQuarantined: boolean;
+/** Read the JSONB column, which may arrive parsed or (legacy rows) as a string. */
+export function parseAttachmentMeta(value: unknown): AttachmentMeta[] {
+  const parsed = typeof value === "string" && value ? JSON.parse(value) : value;
+  return Array.isArray(parsed) ? parsed : [];
+}
+
+/** Quarantine every attachment, keeping any more specific reason already set. */
+export function quarantineAll(attachments: AttachmentMeta[], reason: string): AttachmentMeta[] {
+  return attachments.map((att) => ({
+    ...att,
+    isInline: false,
+    quarantined: true,
+    quarantineReason: att.quarantineReason ?? reason,
+  }));
+}
+
+interface Threat {
+  buffer: Buffer;
+  label: string;
+  filename: string;
+  declaredType: string;
+  sniffedMime: string | null;
+}
+
+/** Why an attachment should be quarantined, or null when it looks fine. */
+async function findThreat({ buffer, label, filename, declaredType, sniffedMime }: Threat): Promise<string | null> {
+  // First, so a real virus signature wins over the cosmetic reasons below.
+  const verdict = await scanBufferIfEnabled(buffer, label);
+  if (verdict.status === "infected") return `virus detected: ${verdict.signature}`;
+
+  const ext = extOf(filename);
+  if (BLOCKLIST.has(ext)) return `extension .${ext} is on the blocklist`;
+  if (!sniffedMime) return null;
+  if (isActiveMime(sniffedMime)) return `active content detected (${sniffedMime})`;
+
+  // Mail clients often send a slightly wrong type, so only a different family
+  // (an "image" that is really a zip) is treated as the polyglot trick.
+  const familyDiffers = declaredType.split("/")[0] !== sniffedMime.split("/")[0];
+  if (declaredType !== "application/octet-stream" && familyDiffers) {
+    return `declared type ${declaredType} does not match actual content ${sniffedMime}`;
+  }
+  return null;
 }
 
 /**
- * Process attachments from a parsed inbound email: enforce limits, sniff
- * magic bytes, sanitize filenames, upload to S3, and return metadata to be
- * stored on the email row. Never throws on a single bad attachment — that
- * attachment is dropped from the result instead, so a malformed item can't
- * block delivery of the legitimate ones.
+ * Process attachments from a parsed inbound email: enforce limits, sniff magic
+ * bytes, sanitize filenames, upload to S3, and return the metadata to store on
+ * the email row. An S3 failure throws so the whole notification is retried —
+ * skipping the attachment would lose it silently.
  */
 export async function ingestAttachments(
-  raw: MailAttachment[] | undefined,
+  raw: MailAttachment[],
   userId: string,
   emailId: string,
-): Promise<IngestResult> {
-  if (!raw || raw.length === 0) return { attachments: [], hasQuarantined: false };
-
+): Promise<AttachmentMeta[]> {
   const out: AttachmentMeta[] = [];
   let totalSize = 0;
-  let hasQuarantined = false;
 
-  const items = raw.slice(0, MAX_ATTACHMENTS_PER_EMAIL);
   if (raw.length > MAX_ATTACHMENTS_PER_EMAIL) {
     console.warn(`[attachments] ${emailId}: dropped ${raw.length - MAX_ATTACHMENTS_PER_EMAIL} attachments (exceeded count limit)`);
   }
 
-  for (let i = 0; i < items.length; i++) {
-    const att = items[i];
+  for (const [idx, att] of raw.slice(0, MAX_ATTACHMENTS_PER_EMAIL).entries()) {
     if (!att.content) continue;
-
     const buffer = Buffer.isBuffer(att.content) ? att.content : Buffer.from(att.content as any);
     const size = buffer.byteLength;
-
-    if (size > MAX_ATTACHMENT_SIZE_BYTES) {
+    if (size > MAX_ATTACHMENT_SIZE_BYTES || totalSize + size > MAX_TOTAL_SIZE_BYTES) {
       console.warn(`[attachments] ${emailId}: skipped oversize attachment (${size} bytes)`);
       continue;
     }
-    if (totalSize + size > MAX_TOTAL_SIZE_BYTES) {
-      console.warn(`[attachments] ${emailId}: total size cap reached, dropping remaining attachments`);
-      break;
-    }
     totalSize += size;
 
-    const filename = sanitizeFilename(att.filename, i);
-    const declaredType = (att.contentType || "application/octet-stream").toLowerCase();
-
-    // Magic-byte sniff. file-type returns undefined for plain text and many
-    // legitimate non-binary formats — that's fine; we just fall back to the
-    // declared type. The mismatch check only fires when sniffing succeeds.
-    let sniffedMime: string | null = null;
-    try {
-      const sniff = await fileTypeFromBuffer(buffer);
-      if (sniff) sniffedMime = sniff.mime.toLowerCase();
-    } catch {
-      // ignore
-    }
-
-    let quarantined = false;
-    let quarantineReason: string | null = null;
-
-    // ClamAV (no-op if CLAMAV_HOST unset). Run before extension checks so a
-    // genuine virus signature wins over the cosmetic reason.
-    const verdict = await scanBufferIfEnabled(buffer, `${emailId}/${i}`);
-    if (verdict.status === "infected") {
-      quarantined = true;
-      quarantineReason = `virus detected: ${verdict.signature}`;
-    }
-
-    const ext = extOf(filename);
-    if (!quarantined && ext && BLOCKLIST.has(ext)) {
-      quarantined = true;
-      quarantineReason = `extension .${ext} is on the blocklist`;
-    } else if (!quarantined && sniffedMime && isActiveMime(sniffedMime)) {
-      // Active content regardless of how it was declared.
-      quarantined = true;
-      quarantineReason = `active content detected (${sniffedMime})`;
-    } else if (!quarantined && sniffedMime && declaredType && declaredType !== "application/octet-stream" && declaredType !== sniffedMime) {
-      // Declared vs actual mismatch — could be benign (browsers send wrong
-      // MIME all the time) but is also the classic polyglot trick.
-      const declaredFamily = declaredType.split("/")[0];
-      const sniffedFamily = sniffedMime.split("/")[0];
-      if (declaredFamily !== sniffedFamily) {
-        quarantined = true;
-        quarantineReason = `declared type ${declaredType} does not match actual content ${sniffedMime}`;
-      }
-    }
-
-    // Canonical content type we trust for serving: prefer sniff over declared.
-    const canonicalType = sniffedMime || declaredType;
-
-    const key = s3Key(userId, emailId, i);
-    const sha256 = crypto.createHash("sha256").update(buffer).digest("hex");
-
-    try {
-      await s3.send(new PutObjectCommand({
-        Bucket: S3_INBOUND_BUCKET,
-        Key: key,
-        Body: buffer,
-        ContentType: canonicalType,
-        ServerSideEncryption: "AES256",
-        // Filename is NEVER part of the S3 key — only metadata, so a malicious
-        // sender can't influence storage paths.
-        Metadata: {
-          "original-filename-sha256": crypto.createHash("sha256").update(filename).digest("hex"),
-        },
-      }));
-    } catch (err) {
-      console.error(`[attachments] ${emailId}: S3 upload failed for idx=${i}:`, err);
-      continue;
-    }
-
+    const filename = sanitizeFilename(att.filename, idx);
+    const declaredType = normalizeMimeType(att.contentType);
+    const sniffedMime = await sniffMime(buffer);
+    const contentType = sniffedMime ?? declaredType;
+    const quarantineReason = await findThreat({ buffer, label: `${emailId}/${idx}`, filename, declaredType, sniffedMime });
+    const quarantined = quarantineReason !== null;
     const contentId = att.cid ? att.cid.replace(/^<|>$/g, "") : null;
-    // mailparser flags inline attachments via contentDisposition === 'inline'
-    // OR by referencing them via cid in the HTML body. We only honor inline
-    // for verified image MIMEs.
     const requestedInline = att.contentDisposition === "inline" || !!contentId;
-    const isInline = requestedInline && !quarantined && INLINE_IMAGE_MIMES.has(canonicalType);
 
-    if (quarantined) hasQuarantined = true;
+    const key = s3Key(userId, emailId, idx);
+    // The filename never reaches the key, so a sender can't influence paths.
+    await s3.send(new PutObjectCommand({
+      Bucket: S3_INBOUND_BUCKET,
+      Key: key,
+      Body: buffer,
+      ContentType: contentType,
+      ServerSideEncryption: "AES256",
+    }));
 
     out.push({
-      idx: i,
+      idx,
       filename,
-      contentType: canonicalType,
+      contentType,
       declaredType,
       size,
       contentId,
-      isInline,
+      isInline: requestedInline && !quarantined && INLINE_IMAGE_MIMES.has(contentType),
       s3Key: key,
-      sha256,
+      sha256: crypto.createHash("sha256").update(buffer).digest("hex"),
       quarantined,
       quarantineReason,
     });
   }
+  return out;
+}
 
-  return { attachments: out, hasQuarantined };
+// Undefined for plain text and many legitimate formats; callers fall back to
+// the declared type.
+async function sniffMime(buffer: Buffer): Promise<string | null> {
+  try {
+    return (await fileTypeFromBuffer(buffer))?.mime.toLowerCase() ?? null;
+  } catch {
+    return null;
+  }
 }

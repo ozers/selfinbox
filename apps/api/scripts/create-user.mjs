@@ -75,6 +75,7 @@ async function main() {
     process.exit(1);
   }
 
+  email = email.trim().toLowerCase();
   if (password.length < 8) {
     console.error("Password must be at least 8 characters.");
     process.exit(1);
@@ -85,7 +86,9 @@ async function main() {
   let ssl;
   if (/[?&]sslmode=disable\b/.test(DATABASE_URL)) {
     ssl = false;
-  } else if (/[?&]sslmode=(require|verify-ca|verify-full|prefer)\b/.test(DATABASE_URL)) {
+  } else if (/[?&]sslmode=verify-(ca|full)\b/.test(DATABASE_URL)) {
+    ssl = true;
+  } else if (/[?&]sslmode=(require|prefer)\b/.test(DATABASE_URL)) {
     ssl = { rejectUnauthorized: false };
   } else {
     const isLocal =
@@ -102,7 +105,7 @@ async function main() {
   const sql = postgres(DATABASE_URL, { ssl, max: 1 });
 
   try {
-    const [existing] = await sql`SELECT id FROM users WHERE email = ${email}`;
+    const [existing] = await sql`SELECT id FROM users WHERE LOWER(email) = ${email}`;
     if (existing) {
       console.error(`A user with email "${email}" already exists.`);
       process.exit(1);
@@ -118,6 +121,11 @@ async function main() {
       INSERT INTO users (id, name, email, password_hash, email_verified_at)
       VALUES (${id}, ${name}, ${email}, ${passwordHash}, NOW())
     `;
+    // The first account runs the instance (see src/lib/operator.ts). A database
+    // the current version hasn't booted on lacks the column; booting sets it.
+    await sql`UPDATE users SET is_operator = true WHERE id = ${id} AND NOT EXISTS (SELECT 1 FROM users WHERE id <> ${id})`.catch((err) => {
+      if (err.code !== "42703") throw err;
+    });
 
     console.log(`\n✓ User created: ${name} <${email}>`);
     console.log("  Log in at your Selfinbox instance.");

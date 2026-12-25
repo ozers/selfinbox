@@ -1,3 +1,6 @@
+import { parseAttachmentMeta, type AttachmentMeta } from "./lib/attachments.js";
+import { smtpRelay } from "./lib/config.js";
+
 export function serializeUser(row: any) {
   return {
     id: row.id,
@@ -6,7 +9,7 @@ export function serializeUser(row: any) {
     emailVerifiedAt: row.email_verified_at || null,
     suspendedAt: row.suspended_at || null,
     createdAt: row.created_at,
-  }
+  };
 }
 
 function serializeDnsRecord(row: any) {
@@ -16,7 +19,7 @@ function serializeDnsRecord(row: any) {
     name: row.name,
     value: row.value,
     verified: !!row.verified,
-  }
+  };
 }
 
 export function serializeAddress(row: any) {
@@ -28,23 +31,25 @@ export function serializeAddress(row: any) {
     forwardingVerifiedAt: row.forwarding_verified_at || null,
     isCatchall: !!row.is_catchall,
     isActive: !!row.is_active,
-  }
+  };
 }
 
-export function serializeDomain(row: any) {
+export function serializeDomain(row: any, cloudflareAvailable: boolean) {
   return {
     id: row.id,
     domain: row.domain,
     status: row.status,
     createdAt: row.created_at,
+    deliveryTracking: !!row.delivery_tracking,
+    smtpAvailable: smtpRelay() !== null,
+    cloudflareAvailable,
     addresses: (row.addresses || []).map(serializeAddress),
     dnsRecords: (row.dns_records || []).map(serializeDnsRecord),
-  }
+  };
 }
 
-function serializeAttachment(att: any) {
-  // Only public, safe fields. We deliberately do NOT expose s3Key or sha256
-  // to the client — the API is the only path to the bytes.
+// Deliberately omits s3Key and sha256: the API is the only path to the bytes.
+function serializeAttachment(att: AttachmentMeta) {
   return {
     idx: att.idx,
     filename: att.filename,
@@ -55,66 +60,51 @@ function serializeAttachment(att: any) {
     isInline: !!att.isInline,
     quarantined: !!att.quarantined,
     quarantineReason: att.quarantineReason ?? null,
-  }
+  };
 }
 
-export function serializeEmail(row: any) {
-  // attachments_meta may come back as a parsed array (postgres.js JSONB) or a
-  // string depending on the driver path. Handle both.
-  const rawAtts = row.attachments_meta
-  const atts = Array.isArray(rawAtts)
-    ? rawAtts
-    : (typeof rawAtts === "string" && rawAtts ? JSON.parse(rawAtts) : [])
-
+function serializeEmailBase(row: any) {
   return {
     id: row.id,
     direction: row.direction,
     from: row.from_addr,
+    fromName: row.from_name || null,
     to: JSON.parse(row.to_addrs || "[]"),
-    cc: JSON.parse(row.cc_addrs || "[]"),
     subject: row.subject,
-    bodyText: row.body_text,
-    bodyHtml: row.body_html,
     isRead: !!row.is_read,
+    isSpam: !!row.is_spam,
     createdAt: row.created_at,
     address: row.address,
-    attachments: atts.map(serializeAttachment),
+    deliveredTo: row.delivered_to || null,
     hasQuarantined: !!row.has_quarantined,
-  }
+    deliveryStatus: row.delivery_status || null,
+    forwardStatus: row.forward_status || null,
+  };
 }
 
-import { decrypt, isEncrypted } from "./lib/secret-box.js"
-
-// SMTP row serializer. Two variants:
-//
-//   serializeSmtp(row)        → masked view; never returns the password.
-//                                Used by GET /api/domains/:id/smtp.
-//   serializeSmtpReveal(row)  → one-shot reveal; returns plaintext password
-//                                exactly once (POST /smtp/regenerate).
-//
-// Legacy rows (created before envelope encryption) store the password as
-// plaintext; we still return them on reveal but flag them so callers can
-// nudge users to regenerate.
-
-export function serializeSmtp(row: any) {
-  return {
-    host: row.host,
-    port: row.port,
-    username: row.username,
-    hasPassword: !!row.password,
-    encryption: row.encryption,
-  }
+/** List row: no bodies, so a page of large newsletters stays small. */
+export function serializeEmailSummary(row: any) {
+  return { ...serializeEmailBase(row), snippet: row.snippet, attachmentCount: Number(row.attachment_count) };
 }
 
-export function serializeSmtpReveal(row: any) {
-  const raw: string = row.password ?? ""
-  const password = raw && isEncrypted(raw) ? decrypt(raw) : raw
+export function serializeEmail(row: any) {
   return {
-    host: row.host,
-    port: row.port,
-    username: row.username,
-    password,
-    encryption: row.encryption,
-    legacy: raw ? !isEncrypted(raw) : false,
-  }
+    ...serializeEmailBase(row),
+    cc: JSON.parse(row.cc_addrs || "[]"),
+    replyTo: row.reply_to || null,
+    bodyText: row.body_text,
+    bodyHtml: row.body_html,
+    attachments: parseAttachmentMeta(row.attachments_meta).map(serializeAttachment),
+    deliveryDetail: row.delivery_detail || null,
+    deliveryUpdatedAt: row.delivery_updated_at || null,
+    forwardDetail: row.forward_detail || null,
+    authResults: row.auth_results || null,
+    messageId: row.rfc_message_id || null,
+  };
+}
+
+/** Relay settings without the password, which is only ever shown when generated. */
+export function serializeSmtp(domain: string, hasPassword: boolean) {
+  const relay = smtpRelay()!;
+  return { ...relay, username: `postmaster@${domain}`, encryption: "STARTTLS", hasPassword };
 }

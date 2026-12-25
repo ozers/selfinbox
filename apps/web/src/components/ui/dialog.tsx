@@ -1,6 +1,4 @@
 import { useEffect, useRef } from "react"
-import { motion, AnimatePresence } from "framer-motion"
-import { X } from "lucide-react"
 import { Button } from "./button"
 
 interface DialogProps {
@@ -10,107 +8,58 @@ interface DialogProps {
   description?: string
   children?: React.ReactNode
   confirmLabel?: string
-  confirmVariant?: "default" | "destructive" | "hero"
+  confirmVariant?: "default" | "destructive"
+  /** Without it, the dialog only informs and offers "Close". */
   onConfirm?: () => void
   loading?: boolean
 }
 
-export function Dialog({
-  open,
-  onClose,
-  title,
-  description,
-  children,
-  confirmLabel,
-  confirmVariant = "default",
-  onConfirm,
-  loading,
-}: DialogProps) {
-  const panelRef = useRef<HTMLDivElement>(null)
+export function Dialog(props: DialogProps) {
+  return props.open ? <OpenDialog {...props} /> : null
+}
 
-  // Close on Escape, move focus into the panel when it opens, and trap Tab
-  // inside the panel so keyboard users can't reach the page behind the modal.
+// The native element brings the focus trap, Escape and an inert page behind it.
+function OpenDialog({ onClose, title, description, children, confirmLabel, confirmVariant, onConfirm, loading }: DialogProps) {
+  const ref = useRef<HTMLDialogElement>(null)
+
   useEffect(() => {
-    if (!open) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        onClose()
-        return
-      }
-      if (e.key === "Tab" && panelRef.current) {
-        const focusables = panelRef.current.querySelectorAll<HTMLElement>(
-          'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
-        )
-        if (focusables.length === 0) return
-        const first = focusables[0]
-        const last = focusables[focusables.length - 1]
-        const active = document.activeElement
-        if (e.shiftKey && (active === first || active === panelRef.current)) {
-          e.preventDefault()
-          last.focus()
-        } else if (!e.shiftKey && active === last) {
-          e.preventDefault()
-          first.focus()
-        }
-      }
-    }
-    document.addEventListener("keydown", onKey)
-    panelRef.current?.focus()
-    return () => document.removeEventListener("keydown", onKey)
-  }, [open, onClose])
+    const dialog = ref.current!
+    dialog.showModal()
+    return () => dialog.close()
+  }, [])
 
   return (
-    <AnimatePresence>
-      {open && (
-        <>
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm"
-            onClick={onClose}
-          />
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-            <motion.div
-              ref={panelRef}
-              tabIndex={-1}
-              role="dialog"
-              aria-modal="true"
-              aria-label={title}
-              initial={{ opacity: 0, scale: 0.95, y: 10 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.95, y: 10 }}
-              className="w-full max-w-md rounded-xl border border-border bg-card p-6 shadow-xl focus:outline-none"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="flex items-start justify-between">
-                <div>
-                  <h3 className="text-lg font-semibold text-foreground">{title}</h3>
-                  {description && (
-                    <p className="mt-1 text-sm text-muted-foreground">{description}</p>
-                  )}
-                </div>
-                <button onClick={onClose} aria-label="Close dialog" className="text-muted-foreground hover:text-foreground">
-                  <X className="h-5 w-5" />
-                </button>
-              </div>
-              {children && <div className="mt-4">{children}</div>}
-              {(confirmLabel || onConfirm) && (
-                <div className="mt-6 flex justify-end gap-3">
-                  <Button variant="ghost" onClick={onClose}>Cancel</Button>
-                  <Button
-                    variant={confirmVariant}
-                    onClick={onConfirm}
-                    disabled={loading}
-                  >
-                    {loading ? "Processing..." : confirmLabel || "Confirm"}
-                  </Button>
-                </div>
-              )}
-            </motion.div>
-          </div>
-        </>
-      )}
-    </AnimatePresence>
+    <dialog
+      ref={ref}
+      aria-label={title}
+      onCancel={(e) => {
+        e.preventDefault()
+        onClose()
+      }}
+      onMouseDown={(e) => {
+        if (e.target === ref.current) onClose() // the backdrop
+      }}
+      className="animate-enter m-auto w-[calc(100%-2rem)] max-w-md rounded-lg border border-border bg-card p-0 text-foreground shadow-2xl"
+    >
+      <form
+        className="p-6"
+        onSubmit={(e) => {
+          e.preventDefault()
+          onConfirm?.()
+        }}
+      >
+        <h2 className="display text-xl break-words">{title}</h2>
+        {description && <p className="mt-2 text-sm leading-relaxed text-muted-foreground">{description}</p>}
+        {children && <div className="mt-5">{children}</div>}
+        <div className="mt-6 flex justify-end gap-2">
+          <Button variant="outline" onClick={onClose}>{onConfirm ? "Cancel" : "Close"}</Button>
+          {onConfirm && (
+            <Button type="submit" variant={confirmVariant} disabled={loading}>
+              {loading ? "Working..." : confirmLabel ?? "Confirm"}
+            </Button>
+          )}
+        </div>
+      </form>
+    </dialog>
   )
 }

@@ -1,23 +1,27 @@
 import { Link, Outlet } from "react-router-dom"
-import { Mail } from "lucide-react"
+import { Brand, EnvelopeArt } from "@/components/brand"
 
-const BRAND_NAME = (import.meta.env.VITE_BRAND_NAME as string) || "Selfinbox"
+/** A post-yellow panel beside the content, for screens outside the app itself. */
+export function SplitLayout({ side, children }: { side: React.ReactNode; children: React.ReactNode }) {
+  return (
+    <div className="flex min-h-dvh flex-col lg:grid lg:grid-cols-[2fr_3fr]">
+      <div className="overflow-hidden bg-signal text-signal-foreground lg:sticky lg:top-0 lg:h-dvh">{side}</div>
+      <main className="flex min-w-0 flex-1 flex-col px-5 py-10 sm:px-12 lg:justify-center lg:px-16">{children}</main>
+    </div>
+  )
+}
 
 export function AuthLayout() {
   return (
-    <div className="flex min-h-screen items-center justify-center bg-background px-4">
-      <div className="airmail-stripe fixed inset-x-0 top-0 h-[3px]" aria-hidden="true" />
-      <div className="w-full max-w-sm">
-        <div className="mb-8 flex flex-col items-center gap-2">
-          <Link to="/" className="mb-4 flex items-center gap-2">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-primary">
-              <Mail className="h-4.5 w-4.5 text-primary-foreground" />
-            </div>
-            <span className="font-display text-2xl text-foreground">{BRAND_NAME}</span>
-          </Link>
+    <SplitLayout
+      side={
+        <div className="flex h-full flex-col p-5 lg:p-10">
+          <Link to="/" className="w-fit"><Brand /></Link>
+          <div className="hidden flex-1 items-center lg:flex"><EnvelopeArt className="w-full max-w-xl translate-x-10 scale-125" /></div>
         </div>
-        <Outlet />
-      </div>
-    </div>
+      }
+    >
+      <div className="w-full max-w-sm"><Outlet /></div>
+    </SplitLayout>
   )
 }

@@ -1,23 +1,21 @@
 import { useEffect, lazy, Suspense } from "react"
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom"
 import { AuthLayout } from "@/components/layouts/auth-layout"
-import { DashboardLayout } from "@/components/layouts/dashboard-layout"
+import { AppLayout, PageLayout } from "@/components/layouts/app-layout"
 import { MockDataProvider } from "@/lib/mock-data"
 import { useAuth } from "@/lib/auth"
 import Login from "@/pages/login"
 import Register from "@/pages/register"
 import VerifyEmail from "@/pages/verify-email"
+import ConfirmForwarding from "@/pages/confirm-forwarding"
 import ForgotPassword from "@/pages/forgot-password"
 import ResetPassword from "@/pages/reset-password"
 import Setup from "@/pages/setup"
-import Dashboard from "@/pages/dashboard"
 import Domains from "@/pages/domains"
 import DomainDetail from "@/pages/domain-detail"
 import DomainSmtp from "@/pages/domain-smtp"
-import Inbox from "@/pages/inbox"
-import EmailDetail from "@/pages/email-detail"
+import Mail from "@/pages/mail"
 import Settings from "@/pages/settings"
-import OAuthCloudflareDone from "@/pages/oauth-cloudflare-done"
 
 // Build mode. Set at build time via VITE_MODE. Three values, each a distinct
 // deployable. The flags below derive from MODE; because MODE is a build-time
@@ -25,7 +23,7 @@ import OAuthCloudflareDone from "@/pages/oauth-cloudflare-done"
 // route groups out of each build.
 //
 //   app       — the install / self-host build. ONLY the real inbox: login +
-//               dashboard. No public landing, NO demo. `/` → `/login`.
+//               mail. No public landing, NO demo. `/` → `/login`.
 //   public    — landing at `/` + the real inbox + the demo. The landing has
 //               no Sign In link; the owner bookmarks `/login`. This is
 //               selfinbox.ozersubasi.com's model.
@@ -34,7 +32,7 @@ import OAuthCloudflareDone from "@/pages/oauth-cloudflare-done"
 const MODE = (import.meta.env.VITE_MODE as string) || "app"
 const REPO_URL = "https://github.com/ozers/selfinbox"
 
-// The real authenticated app (login + dashboard). Present in `app` + `public`.
+// The real authenticated app (login + mail). Present in `app` + `public`.
 const HAS_APP = MODE === "app" || MODE === "public"
 // The mock-data demo. Travels WITH the landing, never with the install build.
 const HAS_DEMO = MODE === "public" || MODE === "marketing"
@@ -62,7 +60,7 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
 function GuestRoute({ children }: { children: React.ReactNode }) {
   const { user, loading } = useAuth()
   if (loading) return null
-  if (user) return <Navigate to="/dashboard" replace />
+  if (user) return <Navigate to="/inbox" replace />
   return <>{children}</>
 }
 
@@ -72,19 +70,19 @@ function GuestRoute({ children }: { children: React.ReactNode }) {
 function RootRedirect() {
   const { user, loading } = useAuth()
   if (loading) return null
-  return <Navigate to={user ? "/dashboard" : "/login"} replace />
+  return <Navigate to={user ? "/inbox" : "/login"} replace />
 }
 
-// `public` mode root: logged-in owner lands on the dashboard, everyone else
+// `public` mode root: logged-in owner lands in the inbox, everyone else
 // sees the marketing landing.
 function RootLanding() {
   const { user, loading } = useAuth()
   if (loading) return null
-  if (user) return <Navigate to="/dashboard" replace />
+  if (user) return <Navigate to="/inbox" replace />
   return <Landing />
 }
 
-// The real app's routes — auth pages, setup wizard, dashboard. Returned as a
+// The real app's routes — auth pages, setup wizard, mail. Returned as a
 // fragment so it can be conditionally spliced into <Routes>.
 function appRoutes() {
   return (
@@ -100,24 +98,23 @@ function appRoutes() {
       {/* Reachable signed in or out: register logs the user in, so the emailed link usually opens with a session */}
       <Route element={<AuthLayout />}>
         <Route path="/verify-email" element={<VerifyEmail />} />
+        {/* Opened by whoever owns the forwarding destination, often without an account here */}
+        <Route path="/confirm-forwarding" element={<ConfirmForwarding />} />
       </Route>
 
       {/* Setup wizard (protected) */}
       <Route path="/setup" element={<ProtectedRoute><Setup /></ProtectedRoute>} />
 
-      {/* Dashboard (protected) */}
-      <Route element={<ProtectedRoute><DashboardLayout /></ProtectedRoute>}>
-        <Route path="/dashboard" element={<Dashboard />} />
-        <Route path="/domains" element={<Domains />} />
-        <Route path="/domains/:id" element={<DomainDetail />} />
-        <Route path="/domains/:id/smtp" element={<DomainSmtp />} />
-        <Route path="/inbox" element={<Inbox />} />
-        <Route path="/inbox/:emailId" element={<EmailDetail />} />
-        <Route path="/settings" element={<Settings />} />
+      {/* The app (protected) */}
+      <Route element={<ProtectedRoute><AppLayout /></ProtectedRoute>}>
+        <Route path="/inbox/:emailId?" element={<Mail />} />
+        <Route element={<PageLayout />}>
+          <Route path="/domains" element={<Domains />} />
+          <Route path="/domains/:id" element={<DomainDetail />} />
+          <Route path="/domains/:id/smtp" element={<DomainSmtp />} />
+          <Route path="/settings" element={<Settings />} />
+        </Route>
       </Route>
-
-      {/* OAuth callbacks */}
-      <Route path="/oauth/cloudflare/done" element={<OAuthCloudflareDone />} />
     </>
   )
 }
@@ -126,12 +123,13 @@ function appRoutes() {
 // MockDataProvider so the hooks read fixture data and never touch the API.
 function demoRoutes() {
   return (
-    <Route element={<MockDataProvider><DashboardLayout /></MockDataProvider>}>
-      <Route path="/demo" element={<Dashboard />} />
-      <Route path="/demo/inbox" element={<Inbox />} />
-      <Route path="/demo/inbox/:emailId" element={<EmailDetail />} />
-      <Route path="/demo/domains" element={<Domains />} />
-      <Route path="/demo/domains/:id" element={<DomainDetail />} />
+    <Route element={<MockDataProvider><AppLayout /></MockDataProvider>}>
+      <Route path="/demo" element={<Navigate to="/demo/inbox" replace />} />
+      <Route path="/demo/inbox/:emailId?" element={<Mail />} />
+      <Route element={<PageLayout />}>
+        <Route path="/demo/domains" element={<Domains />} />
+        <Route path="/demo/domains/:id" element={<DomainDetail />} />
+      </Route>
     </Route>
   )
 }

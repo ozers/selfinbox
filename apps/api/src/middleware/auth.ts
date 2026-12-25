@@ -1,7 +1,7 @@
 import { Context, Next } from "hono";
 import { jwtVerify } from "jose";
 import sql from "../db.js";
-import type { AppVariables } from "../lib/context.js";
+import type { AppVariables, SessionUser } from "../lib/context.js";
 
 const JWT_SECRET = process.env.JWT_SECRET || "";
 
@@ -39,34 +39,31 @@ export async function authMiddleware(c: Context<{ Variables: AppVariables }>, ne
     return c.json({ error: "Unauthorized" }, 401);
   }
 
-  const token = authHeader.slice(7);
-
+  let userId: string;
+  let tokenVersion: number;
   try {
-    const { payload } = await jwtVerify(token, getJwtSecret());
-    const userId = payload.sub as string;
-    const tokenVer = typeof payload.ver === "number" ? payload.ver : 0;
-
-    const [user] = await sql`
-      SELECT id, name, email, email_verified_at, suspended_at, created_at, token_version
-      FROM users WHERE id = ${userId}
-    `;
-
-    if (!user) {
-      return c.json({ error: "User not found" }, 401);
-    }
-
-    // Reject tokens issued before the user's most recent credential rotation
-    // (password reset, password change, email change). Prevents a one-time
-    // JWT compromise from converting into a 7-day session that survives the
-    // user's recovery action.
-    if ((user.token_version ?? 0) !== tokenVer) {
-      return c.json({ error: "Invalid token" }, 401);
-    }
-
-    c.set("user", user);
-    c.set("userId", userId);
-    await next();
+    const { payload } = await jwtVerify(authHeader.slice(7), getJwtSecret(), { algorithms: ["HS256"] });
+    // OAuth state tokens share this secret but carry no subject.
+    if (!payload.sub) throw new Error("token has no subject");
+    userId = payload.sub;
+    tokenVersion = typeof payload.ver === "number" ? payload.ver : 0;
   } catch {
     return c.json({ error: "Invalid token" }, 401);
   }
+
+  // Outside the try: a database hiccup must surface as a 500, not as a 401 that
+  // signs the user out.
+  const [user] = await sql`
+    SELECT id, name, email, email_verified_at, suspended_at, created_at, token_version
+    FROM users WHERE id = ${userId}
+  `;
+  // token_version is bumped on every credential change, so a stolen token
+  // can't outlive the user's recovery.
+  if (!user || (user.token_version ?? 0) !== tokenVersion) {
+    return c.json({ error: "Invalid token" }, 401);
+  }
+
+  c.set("user", user as unknown as SessionUser);
+  c.set("userId", userId);
+  await next();
 }

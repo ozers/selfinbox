@@ -1,33 +1,28 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { useToast } from "@/components/ui/toast"
 
-// Copy-to-clipboard with a success toast and an optional per-field "copied"
-// flag (for buttons that swap their icon to a checkmark for a moment).
-export function useCopy(resetMs = 2000) {
+const FEEDBACK_MS = 2000
+
+/** Copy to the clipboard. `copiedField` names what was just copied, for a moment, so its button can say so. */
+export function useCopy() {
   const { toast } = useToast()
   const [copiedField, setCopiedField] = useState<string | null>(null)
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined)
 
-  useEffect(() => () => {
-    if (timer.current) clearTimeout(timer.current)
-  }, [])
+  useEffect(() => () => clearTimeout(timer.current), [])
 
-  const copy = useCallback(
-    (value: string, opts?: { label?: string; field?: string }) => {
-      navigator.clipboard.writeText(value)
-      toast({
-        type: "success",
-        title: "Copied!",
-        description: opts?.label ? `${opts.label} copied to clipboard` : undefined,
-      })
-      if (opts?.field) {
-        setCopiedField(opts.field)
-        if (timer.current) clearTimeout(timer.current)
-        timer.current = setTimeout(() => setCopiedField(null), resetMs)
-      }
-    },
-    [toast, resetMs]
-  )
+  const copy = useCallback(async (value: string, { field }: { field: string }) => {
+    try {
+      await navigator.clipboard.writeText(value)
+    } catch {
+      // No clipboard without HTTPS, which self-hosters often start without.
+      toast({ type: "error", title: "Couldn't copy", description: "Select the text and copy it yourself." })
+      return
+    }
+    setCopiedField(field)
+    clearTimeout(timer.current)
+    timer.current = setTimeout(() => setCopiedField(null), FEEDBACK_MS)
+  }, [toast])
 
   return { copy, copiedField }
 }

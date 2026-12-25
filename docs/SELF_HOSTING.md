@@ -45,7 +45,7 @@ docker compose up --build -d
 docker compose run --rm app node scripts/create-user.mjs
 ```
 
-Open <http://localhost:3001>. Add a domain in the dashboard → paste the generated DNS records at your registrar → done. SES domain verification (step 4 of the Node walkthrough below) still needs the AWS CLI.
+Open <http://localhost:3001>. Add a domain in the web app → paste the generated DNS records at your registrar → done. SES domain verification (step 4 of the Node walkthrough below) still needs the AWS CLI.
 
 ## TL;DR — Node (manual)
 
@@ -74,7 +74,7 @@ npm run create-user
 (cd apps/web && npm run dev)
 ```
 
-Open <http://localhost:5173> → add a domain in the dashboard → paste the four generated DNS records at your registrar → wait for verification.
+Open <http://localhost:5173> → add a domain in the web app → paste the four generated DNS records at your registrar → wait for verification.
 
 ## Step by step
 
@@ -125,7 +125,7 @@ The script **writes `AWS_REGION`, `S3_INBOUND_BUCKET`, `AWS_ACCESS_KEY_ID` and `
 
 ### 4. Verify your sender domain in SES
 
-> **You can usually skip this step.** Adding a domain in the dashboard (step 7)
+> **You can usually skip this step.** Adding a domain in the web app (step 7)
 > already calls SES to create the identity + DKIM and shows you the exact DNS
 > records to paste — that's the easy path. Only run the CLI commands below if you
 > want to verify your `FROM_EMAIL` domain *before* booting (e.g. so system mail
@@ -160,11 +160,11 @@ To invite someone later: `npm run create-user -- --email they@example.com --name
 
 Open <http://localhost:5173> and log in.
 
-### 7. Add a domain in the dashboard
+### 7. Add a domain in the web app
 
-Click **Add Domain**, enter the domain you verified in step 4. Selfinbox generates four DNS records (MX, SPF, three DKIM CNAMEs, DMARC). Paste them at your registrar — or click the **Cloudflare auto-button** if you use Cloudflare and set `CLOUDFLARE_API_TOKEN`.
+Click **Add Domain**, enter the domain you verified in step 4. Selfinbox generates the DNS records (MX, SPF, three DKIM CNAMEs, DMARC, and an ownership TXT). Paste them at your registrar — or click **Add to Cloudflare** if you use Cloudflare and set `CLOUDFLARE_API_TOKEN`.
 
-DNS propagation takes a few minutes. The dashboard polls in the background and flips the badge to **Active** when all records resolve.
+DNS propagation takes a few minutes. The app polls in the background and flips the badge to **Active** when all records resolve.
 
 ### 8. Send + receive
 
@@ -180,7 +180,7 @@ DNS propagation takes a few minutes. The dashboard polls in the background and f
   verification, request production access (Console → SES → Account dashboard).
 - **Inbound** — send a message from any external mailbox to `you@yourdomain.com`. It appears in the inbox within seconds — **once the API is reachable at a public HTTPS URL**. Inbound does *not* work against `localhost`: AWS SNS delivers received mail to `/api/webhooks/ses/inbound`, which it can only reach over public HTTPS. Outbound + the UI work locally; for inbound, deploy first (see [Going to production](#going-to-production)) and re-run `setup-aws.sh` from the public URL to wire SNS.
 
-From here: add more addresses, enable catch-all (`*@yourdomain.com`), grab per-domain SMTP credentials for your apps, or forward to a personal inbox.
+From here: add more addresses, enable catch-all (`*@yourdomain.com`), or forward to a personal inbox.
 
 ## Going to production
 
@@ -198,10 +198,10 @@ The badge stays **Pending** until SES sees *all* the records. The usual cause is
   ```bash
   # domain ownership token (should return the SES value)
   dig +short TXT _amazonses.yourdomain.com
-  # each DKIM CNAME (run for all three tokens shown in the dashboard)
+  # each DKIM CNAME (run for all three tokens shown in the web app)
   dig +short CNAME <token>._domainkey.yourdomain.com
   ```
-- **CNAME values must not have a trailing dot added by you** — paste exactly what the dashboard shows (`<token>.dkim.amazonses.com`).
+- **CNAME values must not have a trailing dot added by you** — paste exactly what the app shows (`<token>.dkim.amazonses.com`).
 - SES re-checks on its own schedule; after the records resolve it can take a few minutes to flip to **Success**. It is not instant.
 
 ### "Two SPF records" / "two DMARC records" — duplicate-record conflicts
@@ -246,14 +246,20 @@ All config is environment variables. See [`.env.example`](../.env.example) for t
 |---|---|---|
 | `DATABASE_URL` | yes | Any Postgres. SSL auto-enables for non-localhost hosts. Schema auto-creates on boot. |
 | `JWT_SECRET` | yes | 32+ random chars. `openssl rand -base64 48` |
-| `APP_URL` | yes | Public URL. Used for OAuth + email verification links. |
+| `APP_URL` | yes | Public URL. Used for links in emails. |
 | `FROM_EMAIL` | yes | SES-verified sender for system mail. |
 | `AWS_REGION` | yes | Region where SES is configured. |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | yes | IAM user from `setup-aws.sh`. |
 | `S3_INBOUND_BUCKET` | yes | Default `selfinbox-inbound`. |
 | `REGISTRATION_ENABLED` | no | Default `false`. Set `true` to allow public signups. |
 | `WEB_ORIGIN` | no | CORS allow-list for the SPA. Only needed if SPA and API are on different origins. |
-| `CLOUDFLARE_API_TOKEN` *or* `CLOUDFLARE_CLIENT_ID/SECRET` | no | Enables one-click Cloudflare DNS setup. |
+| `CLOUDFLARE_API_TOKEN` | no | Enables one-click Cloudflare DNS setup, for the first account only. |
+| `SNS_FEEDBACK_TOPIC_ARN` | recommended | Topic for delivery, bounce and complaint reports. Written by `setup-aws.sh`. Without it, sent mail stays at "Sent". |
+| `SNS_ALLOWED_TOPIC_ARNS` | recommended | Topics allowed to call the webhooks. Written by `setup-aws.sh`. Default: any topic in your AWS account. |
+| `TRUST_PROXY` | behind a proxy | Number of reverse proxies in front (`1` for Railway or nginx, `2` with Cloudflare on top). Without it, all visitors share one rate limit. |
+| `SEND_LIMIT_PER_HOUR` | no | Emails one account may send per hour. Default `200`. |
+| `COMPLAINT_SUSPEND_THRESHOLD` | no | Spam reports in 30 days that suspend an account. Default `3`. |
+| `SMTP_HOST` / `SMTP_PORT_EXTERNAL` | no | Only for an SMTP relay you run yourself. The SES SMTP endpoint does not accept the generated passwords. |
 | `VITE_BRAND_NAME`, `VITE_SUPPORT_EMAIL` | no | Rebrand the UI without touching code. |
 | `ATTACHMENT_MAX_COUNT` | no | Max attachments per inbound email. Default `20`. |
 | `ATTACHMENT_MAX_SIZE_MB` | no | Per-attachment cap. Default `25`. |
@@ -285,7 +291,7 @@ On the **download path** (`GET /api/emails/:id/attachments/:idx`) the API sends:
 - HTML / SVG / JS payloads are force-served as `text/plain` regardless of headers, so even a determined user can't render them in-browser
 - RFC 6266 `filename*=UTF-8''…` encoding with an ASCII fallback for legacy clients
 
-The email body itself is sanitized client-side with [DOMPurify](https://github.com/cure53/DOMPurify) before any HTML is rendered (scripts, iframes, inline event handlers, dangerous URL schemes stripped; all links rewritten to `target="_blank" rel="noopener noreferrer nofollow"`).
+The email body itself is sanitized client-side with [DOMPurify](https://github.com/cure53/DOMPurify) before any HTML is rendered (scripts, iframes, inline event handlers, dangerous URL schemes stripped; all links rewritten to `target="_blank" rel="noopener noreferrer nofollow"`). It then renders in a sandboxed iframe that can't run scripts and doesn't load remote images until you allow it.
 
 ### Recommended: serve attachments from a separate origin
 
@@ -295,7 +301,7 @@ To do this: deploy the API once, then put your CDN / load balancer in front of i
 
 ## Creating users
 
-Selfinbox is multi-user — one deploy can serve many people, each with their own domains and addresses. By default `REGISTRATION_ENABLED=false`, so the public sign-up form 403s.
+Selfinbox is multi-user — one deploy can serve many people, each with their own domains and addresses. By default `REGISTRATION_ENABLED=false`, so the sign-up page is closed.
 
 **Why is there auth on a self-hosted app?** Because the API has to be publicly reachable: AWS SNS posts inbound mail webhooks to `/api/webhooks/ses/inbound`, which only works over public HTTPS. You can't hide the deploy behind Tailscale or a LAN-only IP. Auth is what keeps the inbox yours.
 
@@ -307,6 +313,8 @@ npm run create-user
 ```
 
 Connects directly to your database — no server running, no `REGISTRATION_ENABLED` flip needed. The account is created email-verified.
+
+The first account is the operator: it can use `CLOUDFLARE_API_TOKEN` and doesn't have to prove domain ownership. Deleting it doesn't pass the role on. To give it to another account, run `UPDATE users SET is_operator = true WHERE email = 'you@example.com'` in the database.
 
 If you want anyone to self-register via the web UI, set `REGISTRATION_ENABLED=true`. Otherwise leave it `false` — the env-var toggle is the entire auth wall.
 
@@ -321,8 +329,8 @@ If you want anyone to self-register via the web UI, set `REGISTRATION_ENABLED=tr
 | `dns_records` | Generated MX/SPF/DKIM/DMARC records, with verification state |
 | `email_addresses` | Per-domain addresses (incl. catch-all), forwarding targets |
 | `emails` | All sent + received messages (body, S3 key, message id) |
-| `smtp_credentials` | Per-domain SMTP user/pass for outbound apps |
-| `bounce_events` | Audit log of SES bounce + complaint notifications |
+| `smtp_credentials` | Per-domain SMTP user/pass, only used with your own relay |
+| `bounce_events` | Audit log of SES bounce + complaint notifications (spam reports count toward suspension) |
 | `email_tokens` | Verification + password-reset tokens (hashed) |
 
 ## Cost
@@ -339,7 +347,7 @@ A single-user deploy with a few hundred emails/month typically runs **under $1/m
 
 ## What's intentionally not included
 
-- **Billing / quotas** — no plan tiers, no per-user limits. The dashboard just shows month-to-date sent and received counts. If you want to monetize, add your own paywall in front.
+- **Billing / quotas** — no plan tiers. The only limit is an hourly send cap per account. The dashboard shows sent and received counts for the last 30 days. If you want to monetize, add your own paywall in front.
 - **Background jobs / queues** — DNS verification runs on a simple poller; bounce/inbound webhooks are handled inline. Fine up to thousands of domains.
 - **Multi-region** — single SES region only.
 - **Outbound IP warmup** — SES handles its own reputation pool. If you need dedicated IPs, configure them in SES directly.

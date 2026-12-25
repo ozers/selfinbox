@@ -1,28 +1,28 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isAllowedSubscribeUrl, verifySnsMessage } from "../src/lib/sns-verify.js";
+import { isAwsSnsUrl, verifySnsMessage } from "../src/lib/sns-verify.js";
 
 // These guard the SNS webhook trust boundary — the only thing standing between
 // "AWS sent this" and "an attacker POSTed this". They must never silently relax.
 
-test("isAllowedSubscribeUrl accepts genuine AWS SNS https hosts", () => {
-  assert.equal(isAllowedSubscribeUrl("https://sns.us-east-1.amazonaws.com/?Action=ConfirmSubscription"), true);
-  assert.equal(isAllowedSubscribeUrl("https://sns.eu-west-1.amazonaws.com/x"), true);
-  assert.equal(isAllowedSubscribeUrl("https://sns.cn-north-1.amazonaws.com.cn/x"), true);
+test("isAwsSnsUrl accepts genuine AWS SNS https hosts", () => {
+  assert.equal(isAwsSnsUrl("https://sns.us-east-1.amazonaws.com/?Action=ConfirmSubscription"), true);
+  assert.equal(isAwsSnsUrl("https://sns.eu-west-1.amazonaws.com/x"), true);
+  assert.equal(isAwsSnsUrl("https://sns.cn-north-1.amazonaws.com.cn/x"), true);
 });
 
-test("isAllowedSubscribeUrl rejects non-https schemes", () => {
-  assert.equal(isAllowedSubscribeUrl("http://sns.us-east-1.amazonaws.com/x"), false);
+test("isAwsSnsUrl rejects non-https schemes", () => {
+  assert.equal(isAwsSnsUrl("http://sns.us-east-1.amazonaws.com/x"), false);
 });
 
-test("isAllowedSubscribeUrl rejects non-AWS and lookalike hosts", () => {
-  assert.equal(isAllowedSubscribeUrl("https://evil.com/x"), false);
+test("isAwsSnsUrl rejects non-AWS and lookalike hosts", () => {
+  assert.equal(isAwsSnsUrl("https://evil.com/x"), false);
   // suffix lookalike — the real domain is a prefix of an attacker domain
-  assert.equal(isAllowedSubscribeUrl("https://sns.us-east-1.amazonaws.com.evil.com/x"), false);
-  assert.equal(isAllowedSubscribeUrl("https://sns.us-east-1.amazonaws.com.attacker.net/x"), false);
+  assert.equal(isAwsSnsUrl("https://sns.us-east-1.amazonaws.com.evil.com/x"), false);
+  assert.equal(isAwsSnsUrl("https://sns.us-east-1.amazonaws.com.attacker.net/x"), false);
   // multi-label "region" is not a real SNS cert host shape
-  assert.equal(isAllowedSubscribeUrl("https://sns.a.b.amazonaws.com/x"), false);
-  assert.equal(isAllowedSubscribeUrl("not a url"), false);
+  assert.equal(isAwsSnsUrl("https://sns.a.b.amazonaws.com/x"), false);
+  assert.equal(isAwsSnsUrl("not a url"), false);
 });
 
 test("verifySnsMessage rejects a missing or non-AWS SigningCertURL", async () => {

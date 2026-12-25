@@ -1,400 +1,322 @@
 import { useState } from "react"
-import { useParams, Link, useNavigate } from "react-router-dom"
-import { Plus, RefreshCw, Trash2, KeyRound, Loader2 } from "lucide-react"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
-import { FormField } from "@/components/ui/form-field"
-import { Breadcrumb } from "@/components/ui/breadcrumb"
-import { Dialog } from "@/components/ui/dialog"
-import { Switch } from "@/components/ui/switch"
-import { PageLoader, PageNotFound } from "@/components/ui/page-state"
-import { useToast } from "@/components/ui/toast"
+import { Link, useNavigate, useParams } from "react-router-dom"
+import { KeyRound, Pause, Pencil, Play, Plus, RefreshCw, Trash2 } from "lucide-react"
+import { AddressForm, type AddressValues } from "@/components/address-form"
 import { DnsRecordList } from "@/components/dns-record-list"
-import { useDomain, useDomainActions, useDemoLinks } from "@/lib/hooks"
-import { isValidEmail, errorMessage } from "@/lib/utils"
-import { staggerContainer, fadeUpItem } from "@/lib/motion"
-import { motion } from "framer-motion"
+import { Badge } from "@/components/ui/badge"
+import { Button, buttonClass } from "@/components/ui/button"
+import { Dialog } from "@/components/ui/dialog"
+import { PageError, PageHeader, PageLoader } from "@/components/ui/page-state"
+import { Switch } from "@/components/ui/switch"
+import { useToast } from "@/components/ui/toast"
+import { domainApi, useDemoLinks, useDomain } from "@/lib/hooks"
+import { cn, errorMessage } from "@/lib/utils"
+import type { Domain, EmailAddress, SavedAddress } from "@/lib/types"
 
-const fieldLabelClass = "text-[10px] font-bold uppercase tracking-widest text-muted-foreground"
+const iconButtonClass = "rounded-md p-2 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
 
 export default function DomainDetailPage() {
   const { id } = useParams()
-  const navigate = useNavigate()
-  const { toast } = useToast()
-  const { domain, loading, refetch } = useDomain(id)
-  const { verifyDomain, createAddress, createCatchall, deleteAddress, deleteDomain } = useDomainActions()
+  const { domain, loading, error, refetch, setDomain } = useDomain(id)
   const { isDemo, domainsPath } = useDemoLinks()
 
-  const [showAddForm, setShowAddForm] = useState(false)
-  const [addressPrefix, setAddressPrefix] = useState("")
-  const [displayName, setDisplayName] = useState("")
-  const [forwardingEmail, setForwardingEmail] = useState("")
-  const [prefixError, setPrefixError] = useState("")
-  const [forwardingError, setForwardingError] = useState("")
-  const [recheckLoading, setRecheckLoading] = useState(false)
-  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false)
-  const [deleteAddressId, setDeleteAddressId] = useState<string | null>(null)
-
   if (loading) return <PageLoader />
-
-  if (!domain) {
-    return <PageNotFound message="Domain not found." backTo={domainsPath} backLabel="Back to Domains" />
-  }
-
-  const handleRecheck = async () => {
-    setRecheckLoading(true)
-    try {
-      await verifyDomain(id!)
-      await refetch()
-      toast({ type: "success", title: "DNS records checked!" })
-    } catch {
-      toast({ type: "error", title: "Failed to check DNS records." })
-    } finally {
-      setRecheckLoading(false)
-    }
-  }
-
-  const resetAddForm = () => {
-    setAddressPrefix("")
-    setDisplayName("")
-    setForwardingEmail("")
-    setPrefixError("")
-    setForwardingError("")
-  }
-
-  const validateAndSaveAddress = async () => {
-    let valid = true
-    setPrefixError("")
-    setForwardingError("")
-
-    if (!addressPrefix.trim()) {
-      setPrefixError("Address prefix is required.")
-      valid = false
-    }
-
-    if (forwardingEmail.trim() && !isValidEmail(forwardingEmail.trim())) {
-      setForwardingError("Enter a valid email address.")
-      valid = false
-    }
-
-    if (!valid) return
-
-    try {
-      await createAddress(id!, addressPrefix.trim(), forwardingEmail.trim() || undefined, displayName.trim() || undefined)
-      await refetch()
-      resetAddForm()
-      setShowAddForm(false)
-      toast({ type: "success", title: "Email address created!" })
-    } catch {
-      toast({ type: "error", title: "Failed to create email address." })
-    }
-  }
-
-  const handleDeleteDomain = async () => {
-    setDeleteDialogOpen(false)
-    try {
-      await deleteDomain(id!)
-      toast({ type: "success", title: "Domain deleted", description: `${domain.domain} has been removed.` })
-      navigate(domainsPath)
-    } catch {
-      toast({ type: "error", title: "Failed to delete domain." })
-    }
-  }
-
-  const handleDeleteAddress = async () => {
-    const addressId = deleteAddressId
-    setDeleteAddressId(null)
-    try {
-      await deleteAddress(id!, addressId!)
-      await refetch()
-      toast({ type: "success", title: "Email address deleted" })
-    } catch {
-      toast({ type: "error", title: "Failed to delete email address." })
-    }
-  }
-
-  const addressToDelete = domain.addresses.find((a) => a.id === deleteAddressId)
+  if (!domain) return <PageError error={error} notFound="Domain not found." onRetry={refetch} backTo={domainsPath} backLabel="Back to Domains" />
 
   return (
-    <motion.div
-      className="space-y-8"
-      variants={staggerContainer}
-      initial="hidden"
-      animate="show"
-    >
-      {/* Breadcrumb */}
-      <motion.div variants={fadeUpItem}>
-        <Breadcrumb
-          items={[
-            { label: "Domains", to: domainsPath },
-            { label: domain.domain },
-          ]}
-        />
-      </motion.div>
-
-      {/* Header */}
-      <motion.div
-        variants={fadeUpItem}
-        className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between"
-      >
-        <div className="flex min-w-0 items-center gap-3">
-          <h1 className="min-w-0 truncate font-mono text-lg font-bold" title={domain.domain}>{domain.domain}</h1>
-          <Badge
-            variant={domain.status === "active" ? "success" : "warning"}
-            className="flex-shrink-0"
-          >
-            {domain.status}
-          </Badge>
-        </div>
-        {!isDemo && (
-          <Link to={`/domains/${id}/smtp`}>
-            <Button variant="outline">
-              <KeyRound className="h-4 w-4" /> SMTP Credentials
-            </Button>
-          </Link>
+    <>
+      <PageHeader title={domain.domain} back={{ to: domainsPath, label: "Domains" }}>
+        {domain.smtpAvailable && !isDemo && (
+          <Link to={`${domainsPath}/${domain.id}/smtp`} className={buttonClass({ variant: "outline" })}><KeyRound className="h-4 w-4" /> SMTP credentials</Link>
         )}
-      </motion.div>
+      </PageHeader>
+      <div className="space-y-12">
+        <AddressSection domain={domain} readOnly={isDemo} onChange={refetch} />
+        <DnsSection domain={domain} readOnly={isDemo} onChecked={setDomain} />
+        {!isDemo && <DeleteDomainSection domain={domain} domainsPath={domainsPath} />}
+      </div>
+    </>
+  )
+}
 
-      {/* DNS Records */}
-      <motion.div
-        variants={fadeUpItem}
-        className="rounded-xl border border-border bg-card"
-      >
-        <div className="flex items-center justify-between border-b border-border px-5 py-4">
-          <h2 className="text-sm font-semibold">DNS Records</h2>
-          {!isDemo && (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={handleRecheck}
-              disabled={recheckLoading}
-            >
-              {recheckLoading ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <RefreshCw className="h-3.5 w-3.5" />
-              )}
-              {recheckLoading ? "Checking..." : "Recheck DNS"}
-            </Button>
-          )}
-        </div>
-        <DnsRecordList records={domain.dnsRecords} />
-      </motion.div>
+function SectionHeader({ title, description, children }: { title: string; description?: string; children?: React.ReactNode }) {
+  return (
+    <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
+      <div className="min-w-0">
+        <h2 className="display text-xl">{title}</h2>
+        {description && <p className="mt-1.5 max-w-xl text-sm leading-relaxed text-muted-foreground">{description}</p>}
+      </div>
+      {children}
+    </div>
+  )
+}
 
-      {/* Email Addresses */}
-      <motion.div
-        variants={fadeUpItem}
-        className="rounded-xl border border-border bg-card"
-      >
-        <div className="flex items-center justify-between border-b border-border px-5 py-4">
-          <h2 className="text-sm font-semibold">Email Addresses</h2>
-          {!isDemo && (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                setShowAddForm(!showAddForm)
-                setPrefixError("")
-                setForwardingError("")
-              }}
-            >
-              <Plus className="h-3.5 w-3.5" /> Add Address
-            </Button>
-          )}
-        </div>
+function dnsSummary(domain: Domain): string {
+  const missing = domain.dnsRecords.filter((r) => !r.verified).length
+  // The server gives up on a domain after 30 days.
+  if (domain.status === "failed") {
+    return missing === 0
+      ? "All records are found, but Amazon SES hasn't confirmed the domain and automatic checks have stopped. Use \"Check now\" to try again."
+      : `${missing} of ${domain.dnsRecords.length} still missing. Automatic checks have stopped, so add them at your DNS provider and then use "Check now".`
+  }
+  if (domain.status !== "active") {
+    return missing === 0
+      ? "All records are found. Amazon SES is still confirming the domain."
+      : `${missing} of ${domain.dnsRecords.length} still missing. Add them at your DNS provider; we check on our own and switch the domain on when they're found.`
+  }
+  if (missing === 0) return "Everything is in place. This domain sends and receives."
+  return `${missing} ${missing === 1 ? "record is" : "records are"} missing. Mail may stop arriving or land in spam until ${missing === 1 ? "it's" : "they're"} back.`
+}
 
-        {!isDemo && showAddForm && (
-          <motion.div
-            initial={{ opacity: 0, height: 0 }}
-            animate={{ opacity: 1, height: "auto" }}
-            className="border-b border-border px-5 py-4"
-          >
-            <div className="flex flex-col gap-3 lg:flex-row lg:items-start">
-              <FormField label="Address" labelClassName={fieldLabelClass} error={prefixError || null} className="flex-1">
-                <div className="mt-1.5 flex items-center gap-1.5">
-                  <Input
-                    placeholder="name"
-                    value={addressPrefix}
-                    onChange={(e) => {
-                      setAddressPrefix(e.target.value)
-                      if (prefixError) setPrefixError("")
-                    }}
-                  />
-                  <span className="text-sm text-muted-foreground">
-                    @{domain.domain}
-                  </span>
-                </div>
-              </FormField>
-              <FormField label="Display name" labelClassName={fieldLabelClass} className="flex-1">
-                <Input
-                  className="mt-1.5"
-                  placeholder="HookSense (optional)"
-                  value={displayName}
-                  onChange={(e) => setDisplayName(e.target.value)}
-                />
-              </FormField>
-              <FormField label="Forward to" labelClassName={fieldLabelClass} error={forwardingError || null} className="flex-1">
-                <Input
-                  className="mt-1.5"
-                  type="email"
-                  placeholder="you@gmail.com (optional)"
-                  value={forwardingEmail}
-                  onChange={(e) => {
-                    setForwardingEmail(e.target.value)
-                    if (forwardingError) setForwardingError("")
-                  }}
-                />
-              </FormField>
-              <div className="flex gap-2 lg:pt-5">
-                <Button size="sm" onClick={validateAndSaveAddress}>
-                  Save
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    setShowAddForm(false)
-                    resetAddForm()
-                  }}
-                >
-                  Cancel
-                </Button>
-              </div>
-            </div>
-          </motion.div>
+function DnsSection({ domain, readOnly, onChecked }: { domain: Domain; readOnly: boolean; onChecked: (domain: Domain) => void }) {
+  const { toast } = useToast()
+  const [checking, setChecking] = useState(false)
+
+  async function recheck() {
+    setChecking(true)
+    try {
+      const updated = await domainApi.verify(domain.id)
+      onChecked(updated)
+      const stillMissing = updated.dnsRecords.filter((r) => !r.verified).length
+      if (stillMissing > 0) {
+        toast({ type: "info", title: `${stillMissing} of ${updated.dnsRecords.length} records not found yet`, description: "DNS changes can take a while to spread." })
+      } else if (updated.status !== "active") {
+        toast({ type: "info", title: "All records found", description: `Amazon SES is still confirming the domain. ${updated.status === "failed" ? "Check again in a few minutes." : "We'll keep checking."}` })
+      } else {
+        toast({ type: "success", title: "All records verified" })
+      }
+    } catch (err) {
+      toast({ type: "error", title: errorMessage(err, "Failed to check DNS records") })
+    } finally {
+      setChecking(false)
+    }
+  }
+
+  return (
+    <section>
+      <SectionHeader title="DNS records" description={dnsSummary(domain)}>
+        {!readOnly && (
+          <Button variant="outline" size="sm" onClick={recheck} disabled={checking}>
+            <RefreshCw className={cn("h-3.5 w-3.5", checking && "animate-spin")} /> {checking ? "Checking..." : "Check now"}
+          </Button>
         )}
+      </SectionHeader>
+      <DnsRecordList records={domain.dnsRecords} />
+    </section>
+  )
+}
 
-        {domain.addresses.length === 0 ? (
-          <div className="px-5 py-10 text-center text-sm text-muted-foreground">
-            No email addresses yet. Add one to get started.
-          </div>
-        ) : (
-          <div className="divide-y divide-border">
-            {domain.addresses.map((addr) => (
-              <div
-                key={addr.id}
-                className="flex items-center gap-3 px-5 py-3.5"
-              >
-                <div className="min-w-0 flex-1">
-                  <p className="font-mono text-sm break-all">
-                    {addr.displayName ? <span className="font-sans font-medium text-foreground">{addr.displayName} </span> : null}
-                    {addr.address}
-                  </p>
-                  {addr.forwardingTo && (
-                    <p className="mt-0.5 text-xs text-muted-foreground">
-                      Forwards to {addr.forwardingTo}
-                    </p>
-                  )}
-                </div>
-                <div className="flex flex-shrink-0 items-center gap-2">
-                  <Badge variant={addr.isActive ? "success" : "warning"}>
-                    {addr.isActive ? "Active" : "Inactive"}
-                  </Badge>
-                  {!isDemo && (
-                    <button
-                      onClick={() => setDeleteAddressId(addr.id)}
-                      className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-status-error"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </motion.div>
+function AddressSection({ domain, readOnly, onChange }: { domain: Domain; readOnly: boolean; onChange: () => void }) {
+  const { toast } = useToast()
+  const [adding, setAdding] = useState(false)
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [deleting, setDeleting] = useState<EmailAddress | null>(null)
+  const [busy, setBusy] = useState(false)
+  const catchall = domain.addresses.find((a) => a.isCatchall)
 
-      {/* Catch-all */}
-      {!isDemo && (() => {
-        const catchall = domain.addresses.find((a) => a.isCatchall)
-        const enabled = !!catchall
-        const handleToggle = async () => {
-          try {
-            if (enabled && catchall) {
-              await deleteAddress(domain.id, catchall.id)
-              toast({ type: "success", title: "Catch-all disabled" })
-            } else {
-              await createCatchall(domain.id)
-              toast({ type: "success", title: "Catch-all enabled", description: `*@${domain.domain}` })
-            }
-            await refetch()
-          } catch (err) {
-            toast({ type: "error", title: errorMessage(err, "Failed to toggle catch-all") })
-          }
-        }
-        return (
-          <motion.div
-            variants={fadeUpItem}
-            className="flex flex-col gap-3 rounded-xl border border-border bg-card px-5 py-4 sm:flex-row sm:items-center sm:justify-between"
-          >
-            <div>
-              <h3 className="text-sm font-semibold">Catch-all Address</h3>
-              <p className="mt-0.5 text-xs text-muted-foreground">
-                {enabled
-                  ? `Active — any address @${domain.domain} routes to this inbox.`
-                  : "Receive emails sent to any address at this domain."}
-              </p>
-            </div>
-            <div className="flex items-center gap-3">
-              <Switch checked={enabled} onChange={handleToggle} aria-label="Toggle catch-all address" />
-            </div>
-          </motion.div>
-        )
-      })()}
+  // Wraps every one-click action: report the outcome, then reload the domain.
+  async function run(action: () => Promise<unknown>, success: string) {
+    setBusy(true)
+    try {
+      await action()
+      toast({ type: "success", title: success })
+      onChange()
+    } catch (err) {
+      toast({ type: "error", title: errorMessage(err, "Something went wrong") })
+    } finally {
+      setBusy(false)
+    }
+  }
 
-      {/* Danger Zone */}
-      {!isDemo && (
-        <motion.div
-          variants={fadeUpItem}
-          className="rounded-xl border border-status-error/30 bg-card"
-        >
-          <div className="border-b border-status-error/30 px-5 py-4">
-            <h2 className="text-sm font-semibold text-status-error">
-              Danger Zone
-            </h2>
-          </div>
-          <div className="flex flex-col gap-3 px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
-            <div>
-              <p className="text-sm font-medium">Delete this domain</p>
-              <p className="mt-0.5 text-xs text-muted-foreground">
-                This will permanently remove the domain and all associated email
-                addresses.
-              </p>
-            </div>
-            <Button variant="destructive" onClick={() => setDeleteDialogOpen(true)} className="w-full sm:w-auto">
-              <Trash2 className="h-4 w-4" /> Delete Domain
-            </Button>
-          </div>
-        </motion.div>
+  function reportSaved(saved: SavedAddress, title: string) {
+    if (saved.confirmationSent === false) {
+      toast({ type: "warning", title, description: `But the confirmation email to ${saved.forwardingTo} couldn't be sent. Use "Resend" to try again.` })
+    } else {
+      toast({ type: "success", title, description: saved.confirmationSent ? `Confirmation link sent to ${saved.forwardingTo}.` : undefined })
+    }
+    setAdding(false)
+    setEditingId(null)
+    onChange()
+  }
+
+  const create = async (values: AddressValues) => reportSaved(await domainApi.createAddress(domain.id, values), "Address created")
+  const update = (addressId: string) => async ({ displayName, forwardingTo }: AddressValues) =>
+    reportSaved(await domainApi.updateAddress(domain.id, addressId, { displayName, forwardingTo }), "Address saved")
+
+  return (
+    <section>
+      <SectionHeader title="Addresses">
+        {!readOnly && !adding && <Button size="sm" onClick={() => setAdding(true)}><Plus className="h-3.5 w-3.5" /> Add address</Button>}
+      </SectionHeader>
+
+      {adding && (
+        <div className="mb-4 rounded-md bg-panel p-5">
+          <AddressForm domain={domain.domain} submitLabel="Create address" onSubmit={create} onCancel={() => setAdding(false)} />
+        </div>
       )}
 
-      {/* Delete Domain Dialog */}
-      <Dialog
-        open={deleteDialogOpen}
-        onClose={() => setDeleteDialogOpen(false)}
-        title="Delete domain"
-        description={`Are you sure you want to delete ${domain.domain}? This will remove all email addresses and cannot be undone.`}
-        confirmLabel="Delete"
-        confirmVariant="destructive"
-        onConfirm={handleDeleteDomain}
-      />
+      {domain.addresses.length === 0 && !adding && (
+        <p className="border-t border-border py-6 text-sm text-muted-foreground">
+          No addresses yet. Mail to this domain is dropped until you add one or turn on catch-all.
+        </p>
+      )}
 
-      {/* Delete Address Dialog */}
+      <ul className="divide-y divide-border border-y border-border empty:hidden">
+        {domain.addresses.map((address) => (
+          <li key={address.id} className="py-3.5">
+            {editingId === address.id ? (
+              <AddressForm
+                editing
+                domain={domain.domain}
+                initial={{ displayName: address.displayName ?? "", forwardingTo: address.forwardingTo ?? "" }}
+                submitLabel="Save"
+                onSubmit={update(address.id)}
+                onCancel={() => setEditingId(null)}
+              />
+            ) : (
+              <AddressRow
+                address={address}
+                readOnly={readOnly}
+                busy={busy}
+                onEdit={() => setEditingId(address.id)}
+                onDelete={() => setDeleting(address)}
+                onToggle={() =>
+                  run(
+                    () => domainApi.updateAddress(domain.id, address.id, { isActive: !address.isActive }),
+                    address.isActive ? "Address paused" : "Address resumed",
+                  )
+                }
+                onResend={() => run(() => domainApi.resendConfirmation(domain.id, address.id), `Confirmation link sent to ${address.forwardingTo}`)}
+              />
+            )}
+          </li>
+        ))}
+      </ul>
+
+      {!readOnly && (
+        <div className="flex items-center justify-between gap-4 py-4">
+          <div>
+            <h3 className="text-sm font-semibold">Catch-all</h3>
+            <p className="mt-0.5 text-sm text-muted-foreground">Receive mail sent to any address at {domain.domain}, even ones you haven't created.</p>
+          </div>
+          <Switch
+            checked={!!catchall}
+            disabled={busy}
+            aria-label="Catch-all"
+            onChange={() => {
+              if (catchall) setDeleting(catchall)
+              else void run(() => domainApi.createAddress(domain.id, { isCatchall: true }), "Catch-all enabled")
+            }}
+          />
+        </div>
+      )}
+
       <Dialog
-        open={deleteAddressId !== null}
-        onClose={() => setDeleteAddressId(null)}
-        title="Delete email address"
+        open={deleting !== null}
+        onClose={() => setDeleting(null)}
+        title={deleting?.isCatchall ? "Turn off catch-all?" : `Delete ${deleting?.address}?`}
         description={
-          addressToDelete
-            ? `Are you sure you want to delete ${addressToDelete.address}? This action cannot be undone.`
-            : ""
+          deleting?.isCatchall
+            ? "Mail to addresses you haven't created will be dropped. Mail you've already received stays."
+            : "New mail to this address will no longer reach it. Mail you've already received stays."
         }
-        confirmLabel="Delete"
+        confirmLabel={deleting?.isCatchall ? "Turn off" : "Delete"}
         confirmVariant="destructive"
-        onConfirm={handleDeleteAddress}
+        onConfirm={() => {
+          const target = deleting!
+          setDeleting(null)
+          void run(() => domainApi.deleteAddress(domain.id, target.id), target.isCatchall ? "Catch-all disabled" : "Address deleted")
+        }}
       />
-    </motion.div>
+    </section>
+  )
+}
+
+interface AddressRowProps {
+  address: EmailAddress
+  readOnly: boolean
+  busy: boolean
+  onEdit: () => void
+  onDelete: () => void
+  onToggle: () => void
+  onResend: () => void
+}
+
+function AddressRow({ address, readOnly, busy, onEdit, onDelete, onToggle, onResend }: AddressRowProps) {
+  const awaitingConfirmation = address.forwardingTo && !address.forwardingVerifiedAt
+  return (
+    <div className="flex items-center gap-3">
+      <div className="min-w-0 flex-1">
+        <p className="break-words text-[15px]">
+          <span className="break-all font-semibold">{address.isCatchall ? "Catch-all" : address.address}</span>
+          {address.displayName && <span className="text-muted-foreground"> as {address.displayName}</span>}
+        </p>
+        {address.forwardingTo && (
+          <p className="mt-0.5 break-words text-sm text-muted-foreground">
+            {awaitingConfirmation ? `Waiting for ${address.forwardingTo} to confirm forwarding` : `Forwards to ${address.forwardingTo}`}
+            {awaitingConfirmation && !readOnly && (
+              <button type="button" onClick={onResend} disabled={busy} className="ml-2 link text-foreground">Resend</button>
+            )}
+          </p>
+        )}
+        {!address.isActive && <p className="mt-0.5 text-sm text-muted-foreground">Still receives mail, but can't send or forward.</p>}
+      </div>
+      <div className="flex flex-shrink-0 items-center gap-1">
+        {!address.isActive && <Badge variant="warning" className="mr-1">Paused</Badge>}
+        {!readOnly && (
+          <>
+            <button type="button" onClick={onToggle} disabled={busy} className={iconButtonClass} aria-label={`${address.isActive ? "Pause" : "Resume"} ${address.address}`}>
+              {address.isActive ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-4 w-4" />}
+            </button>
+            <button type="button" onClick={onEdit} className={iconButtonClass} aria-label={`Edit ${address.address}`}>
+              <Pencil className="h-3.5 w-3.5" />
+            </button>
+            <button type="button" onClick={onDelete} className={`${iconButtonClass} hover:text-status-error`} aria-label={`Delete ${address.address}`}>
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function DeleteDomainSection({ domain, domainsPath }: { domain: Domain; domainsPath: string }) {
+  const { toast } = useToast()
+  const navigate = useNavigate()
+  const [confirming, setConfirming] = useState(false)
+  const [deleting, setDeleting] = useState(false)
+
+  async function handleDelete() {
+    setDeleting(true)
+    try {
+      await domainApi.remove(domain.id)
+      toast({ type: "success", title: "Domain deleted", description: `${domain.domain} has been removed.` })
+      navigate(domainsPath)
+    } catch (err) {
+      toast({ type: "error", title: errorMessage(err, "Failed to delete domain") })
+      setDeleting(false)
+      setConfirming(false)
+    }
+  }
+
+  return (
+    <section className="flex flex-wrap items-center justify-between gap-4 border-t border-border pt-8">
+      <div>
+        <h2 className="display text-xl">Delete this domain</h2>
+        <p className="mt-1.5 text-sm text-muted-foreground">Removes its addresses and every email sent or received on them.</p>
+      </div>
+      <Button variant="destructive" onClick={() => setConfirming(true)}>Delete domain</Button>
+      <Dialog
+        open={confirming}
+        onClose={() => setConfirming(false)}
+        title={`Delete ${domain.domain}?`}
+        description="All of its addresses, emails and attachments will be permanently deleted, and mail to this domain will stop arriving. This can't be undone."
+        confirmLabel="Delete everything"
+        confirmVariant="destructive"
+        onConfirm={handleDelete}
+        loading={deleting}
+      />
+    </section>
   )
 }

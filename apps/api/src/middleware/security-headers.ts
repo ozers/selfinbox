@@ -11,8 +11,8 @@ import type { MiddlewareHandler } from "hono";
 const isProd = process.env.NODE_ENV === "production";
 
 // Allow ops to extend img-src and connect-src without editing code.
-// Example: CSP_IMG_SRC="https://cdn.example.com" enables remote tracking
-// pixels in email previews if you want them.
+// Remote images in email are blocked by the email viewer until the user asks
+// for them; the CSP has to allow https: so that choice can work.
 const extraImg = (process.env.CSP_IMG_SRC ?? "").trim();
 const extraConnect = (process.env.CSP_CONNECT_SRC ?? "").trim();
 

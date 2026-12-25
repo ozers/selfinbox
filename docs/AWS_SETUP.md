@@ -111,14 +111,14 @@ Add the printed TXT (verification) and CNAME (DKIM) records to your DNS, wait a 
 | S3 public-access block | (all on) | Bucket is never public — only SES writes, only the app reads |
 | S3 bucket policy | (inline) | Lets `ses.amazonaws.com` PutObject |
 | SNS topic | `selfinbox-ses-inbound` | Notifies API of new inbound messages |
-| SNS topic | `selfinbox-ses-bounce` | Bounce + complaint notifications |
+| SNS topic | `selfinbox-ses-bounce` | Delivery, bounce + complaint notifications |
 | SNS subscriptions | (HTTPS) | Subscribed to `$APP_URL/api/webhooks/ses/{inbound,bounce}` |
 | IAM user | `selfinbox-app` | The credentials your app uses |
-| IAM inline policy | `selfinbox-app` | SES send/verify/delete-identity + S3 Get/PutObject (least privilege) |
+| IAM inline policy | `selfinbox-app` | SES send/verify/notifications/delete-identity + S3 Get/Put/DeleteObject (least privilege) |
 | SES rule set | `selfinbox-default` | Container for receipt rules |
 | SES receipt rule | `selfinbox-inbound` | Wildcard catch-all → S3 + SNS |
 
-It is **idempotent** — re-running skips anything that already exists. Existing access keys are not rotated.
+It is **idempotent** — re-running skips anything that already exists, and updates the IAM policy and receipt rule to the current version. Existing access keys are not rotated.
 
 ## Manual steps after the script
 
@@ -133,15 +133,9 @@ The CLI prints DNS records you need to add. SES confirms verification within min
 
 This domain must match (or be a parent of) `FROM_EMAIL` in your `.env`.
 
-### 2. Bind bounce/complaint notifications to that identity
+### 2. Delivery, bounce and complaint notifications
 
-```bash
-BOUNCE_ARN=arn:aws:sns:eu-west-1:123456789012:selfinbox-ses-bounce
-aws ses set-identity-notification-topic --identity yourdomain.com \
-  --notification-type Bounce    --sns-topic $BOUNCE_ARN
-aws ses set-identity-notification-topic --identity yourdomain.com \
-  --notification-type Complaint --sns-topic $BOUNCE_ARN
-```
+Nothing to run. With `SNS_FEEDBACK_TOPIC_ARN` set (the script writes it to `.env`), the app points every active domain's notifications at that topic, at boot and whenever a domain is verified. If the app runs on a host, set the variable there too, or sent mail never gets past "Sent".
 
 ### 3. Choose: stay in the SES sandbox, or leave it
 
@@ -189,7 +183,7 @@ SES inbound is **only available in some regions** (`us-east-1`, `us-west-2`, `eu
 sender → MX (inbound-smtp.{region}.amazonaws.com)
        → SES applies the active receipt rule set
        → S3Action: writes incoming/{messageId} to your bucket
-       → SNSAction: publishes JSON notification to selfinbox-ses-inbound
+         and notifies SNS topic selfinbox-ses-inbound
        → SNS → HTTPS POST → /api/webhooks/ses/inbound
        → API fetches raw email from S3, parses, stores in Postgres
        → if forwarding configured, re-sends via SES SendEmail

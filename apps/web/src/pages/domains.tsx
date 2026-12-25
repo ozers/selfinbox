@@ -1,177 +1,97 @@
-import { useState } from "react"
 import { Link } from "react-router-dom"
-import { Plus, Globe, ArrowUpRight } from "lucide-react"
-import { Button } from "@/components/ui/button"
+import { ChevronRight, Plus } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
-import { Breadcrumb } from "@/components/ui/breadcrumb"
+import { Button, buttonClass } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
-import { SegmentedTabs } from "@/components/ui/segmented-tabs"
-import { useDomains, useDemoLinks } from "@/lib/hooks"
-import { staggerContainer as container, fadeUpItem as item } from "@/lib/motion"
-import { motion } from "framer-motion"
-
-type Tab = "all" | "active" | "pending"
+import { PageHeader, PageLoader } from "@/components/ui/page-state"
+import { useDemoLinks, useDomains, useUsage } from "@/lib/hooks"
+import type { Domain } from "@/lib/types"
 
 export default function DomainsPage() {
-  const [activeTab, setActiveTab] = useState<Tab>("all")
-  const { domains, loading } = useDomains()
-  const { isDemo, prefix: linkPrefix, setupPath } = useDemoLinks()
+  const { domains, loading, error, refetch } = useDomains()
+  const { isDemo, setupPath, domainsPath } = useDemoLinks()
 
-  if (loading) {
-    return (
-      <div className="space-y-8">
-        <div className="h-5 w-24 animate-pulse rounded-lg bg-muted" />
-        <div className="flex items-center justify-between">
-          <div className="h-8 w-32 animate-pulse rounded-lg bg-muted" />
-          <div className="h-10 w-32 animate-pulse rounded-lg bg-muted" />
-        </div>
-        <div className="grid gap-4 sm:grid-cols-2">
-          {[1, 2, 3, 4].map((i) => (
-            <div key={i} className="h-32 animate-pulse rounded-xl border border-border bg-muted" />
-          ))}
-        </div>
-      </div>
-    )
+  if (loading) return <PageLoader />
+  if (error && domains.length === 0) {
+    return <EmptyState title="Your domains didn't load" description={error} action={<Button size="sm" onClick={refetch}>Try again</Button>} />
   }
 
-  const filteredDomains = domains.filter((d) => {
-    if (activeTab === "all") return true
-    return d.status === activeTab
-  })
-
-  const tabs: { key: Tab; label: string; count: number }[] = [
-    { key: "all", label: "All", count: domains.length },
-    { key: "active", label: "Active", count: domains.filter((d) => d.status === "active").length },
-    { key: "pending", label: "Pending", count: domains.filter((d) => d.status === "pending").length },
-  ]
-
-  const hasDomains = domains.length > 0
-
-  const emptyDescription =
-    activeTab === "active"
-      ? "No active domains yet. Verify your DNS records to activate a domain."
-      : activeTab === "pending"
-        ? "No pending domains. All your domains are verified."
-        : "No domains found."
-
   return (
-    <motion.div
-      className="space-y-8"
-      variants={container}
-      initial="hidden"
-      animate="show"
-    >
-      {/* Breadcrumb */}
-      <motion.div variants={item}>
-        <Breadcrumb items={[{ label: "Domains" }]} />
-      </motion.div>
-
-      {/* Header */}
-      <motion.div
-        variants={item}
-        className="flex items-center justify-between"
-      >
-        <h1 className="text-2xl font-bold">Domains</h1>
-        {!isDemo && (
-          <Link to={setupPath}>
-            <Button>
-              <Plus className="h-4 w-4" /> Add Domain
-            </Button>
-          </Link>
-        )}
-      </motion.div>
-
-      {!hasDomains ? (
-        <motion.div variants={item}>
-          <EmptyState
-            icon={Globe}
-            title="No domains yet"
-            description="Add your first domain to start sending emails."
-            action={
-              <Link to={setupPath}>
-                <Button>
-                  <Plus className="h-4 w-4" /> Add Domain
-                </Button>
-              </Link>
-            }
-          />
-        </motion.div>
+    <>
+      <PageHeader title="Domains">
+        {!isDemo && <Link to={setupPath} className={buttonClass()}><Plus className="h-4 w-4" /> Add domain</Link>}
+      </PageHeader>
+      {domains.length === 0 ? (
+        <EmptyState title="No domains yet" description="Add one you own to send and receive mail on it." action={<Link to={setupPath} className={buttonClass()}>Add domain</Link>} />
       ) : (
         <>
-          {/* Filter Tabs */}
-          <motion.div variants={item}>
-            <SegmentedTabs
-              tabs={tabs.map((t) => ({ value: t.key, label: t.label, count: t.count }))}
-              value={activeTab}
-              onChange={setActiveTab}
-              itemClassName="px-4 py-2"
-              className="w-full"
-            />
-          </motion.div>
-
-          {/* Domain List */}
-          {filteredDomains.length === 0 ? (
-            <motion.div variants={item}>
-              <EmptyState
-                icon={Globe}
-                title="No domains found"
-                description={emptyDescription}
-              />
-            </motion.div>
-          ) : (
-            <motion.div variants={item} className="grid gap-4 sm:grid-cols-2">
-              {filteredDomains.map((domain) => (
-                <motion.div
-                  key={domain.id}
-                  whileHover={{ scale: 1.005 }}
-                  className="group rounded-xl border border-border bg-card p-5 transition-colors hover:border-primary/30"
-                >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex min-w-0 flex-1 items-center gap-3">
-                      <span
-                        className={
-                          domain.status === "active"
-                            ? "mt-0.5 h-2.5 w-2.5 flex-shrink-0 rounded-full bg-status-active"
-                            : "mt-0.5 h-2.5 w-2.5 flex-shrink-0 rounded-full bg-status-pending animate-status-pulse"
-                        }
-                      />
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate font-mono text-sm font-medium" title={domain.domain}>
-                          {domain.domain}
-                        </p>
-                        <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                          <span>
-                            {domain.addresses.length} address
-                            {domain.addresses.length !== 1 ? "es" : ""}
-                          </span>
-                          <span className="opacity-50">&middot;</span>
-                          <span>
-                            Created {new Date(domain.createdAt).toLocaleDateString()}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-                    <Badge
-                      variant={domain.status === "active" ? "success" : "warning"}
-                      className="flex-shrink-0"
-                    >
-                      {domain.status}
-                    </Badge>
-                  </div>
-                  <div className="mt-4 flex items-center justify-end">
-                    <Link to={`${linkPrefix}/domains/${domain.id}`}>
-                      <Button variant="outline" size="sm">
-                        Manage
-                        <ArrowUpRight className="h-3.5 w-3.5" />
-                      </Button>
-                    </Link>
-                  </div>
-                </motion.div>
-              ))}
-            </motion.div>
-          )}
+          <ul className="divide-y divide-border border-y border-border">
+            {domains.map((domain) => <li key={domain.id}><DomainRow domain={domain} to={`${domainsPath}/${domain.id}`} /></li>)}
+          </ul>
+          <UsageSummary />
         </>
       )}
-    </motion.div>
+    </>
+  )
+}
+
+function DomainRow({ domain, to }: { domain: Domain; to: string }) {
+  const missing = domain.dnsRecords.filter((r) => !r.verified).length
+  const count = domain.addresses.filter((a) => !a.isCatchall).length
+  const facts = [
+    `${count} address${count === 1 ? "" : "es"}`,
+    domain.addresses.some((a) => a.isCatchall) && "catch-all on",
+    missing > 0 && `${missing} DNS record${missing === 1 ? "" : "s"} missing`,
+  ].filter(Boolean)
+  return (
+    <Link to={to} className="flex items-center gap-4 px-2 py-5 hover:bg-panel">
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-lg font-bold">{domain.domain}</span>
+        <span className="block text-sm text-muted-foreground">{facts.join(", ")}</span>
+      </span>
+      {domain.status === "failed" ? <Badge variant="destructive">Not verified</Badge>
+        : domain.status !== "active" ? <Badge variant="warning">Waiting for DNS</Badge>
+        : missing > 0 ? <Badge variant="destructive">Needs attention</Badge>
+        : <Badge variant="success">Working</Badge>}
+      <ChevronRight className="h-5 w-5 flex-shrink-0 text-muted-foreground" />
+    </Link>
+  )
+}
+
+function UsageSummary() {
+  const { usage, loading } = useUsage()
+  if (loading) return null
+  return (
+    <section className="mt-12">
+      <h2 className="display text-xl">Last 30 days</h2>
+      <div className="mt-5 grid gap-x-10 gap-y-8 sm:grid-cols-2">
+        <DailyBars label="received" total={usage.emailsReceived} days={usage.receivedByDay} />
+        <DailyBars label="sent" total={usage.emailsSent} days={usage.sentByDay} />
+      </div>
+    </section>
+  )
+}
+
+// One bar per day, oldest first. Each chart has its own scale: the point is the
+// rhythm, and the total carries the size.
+function DailyBars({ label, total, days }: { label: string; total: number; days: number[] }) {
+  const max = Math.max(1, ...days)
+  const dayName = (index: number) => {
+    const date = new Date()
+    date.setDate(date.getDate() - (days.length - 1 - index))
+    return date.toLocaleDateString(undefined, { month: "short", day: "numeric" })
+  }
+  return (
+    <figure>
+      <figcaption><span className="display text-3xl tabular-nums">{total.toLocaleString()}</span> <span className="text-muted-foreground">{label}</span></figcaption>
+      <div role="img" aria-label={`Emails ${label} per day, at most ${Math.max(0, ...days)}`} className="mt-3 flex h-20 items-end gap-0.5 border-b border-foreground">
+        {days.map((count, i) => (
+          <span key={i} title={`${dayName(i)}: ${count}`} className="flex h-full flex-1 items-end">
+            <span className="w-full rounded-t-sm bg-foreground" style={{ height: `${(count / max) * 100}%` }} />
+          </span>
+        ))}
+      </div>
+      <div className="mt-1.5 flex justify-between text-[13px] text-muted-foreground"><span>{days.length > 0 && dayName(0)}</span><span>Today</span></div>
+    </figure>
   )
 }

@@ -19,5 +19,7 @@ restartPolicyMaxRetries = 3
 # AWS_ACCESS_KEY_ID   → from AWS IAM
 # AWS_SECRET_ACCESS_KEY → from AWS IAM
 # S3_INBOUND_BUCKET   → selfinbox-inbound-<account-id>  (printed by setup-aws.sh)
-# SMTP_HOST           → your-api.railway.app (or custom domain)
+# SNS_ALLOWED_TOPIC_ARNS → printed by setup-aws.sh
+# SNS_FEEDBACK_TOPIC_ARN → printed by setup-aws.sh
+# TRUST_PROXY         → 1 (Railway's proxy; 2 with Cloudflare in front)
 # WEB_ORIGIN          → https://your-web.railway.app  (only if the SPA is on a separate origin)

@@ -72,8 +72,7 @@ In rough priority order:
 1. **Authentication bypass** — anything that lets one user act as another,
    or an unauthenticated request reach an authenticated route.
 2. **Multi-tenant isolation gaps** — anything that lets one user read,
-   modify, or delete another user's data (emails, domains, SMTP creds,
-   attachments).
+   modify, or delete another user's data (emails, domains, attachments).
 3. **Webhook / SNS signature bypass** — anything that lets a forged SNS
    message be processed as authentic.
 4. **Remote code execution / SSRF / SQL injection / path traversal.**

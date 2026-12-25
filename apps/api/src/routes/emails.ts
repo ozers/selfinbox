@@ -1,288 +1,173 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import type { AppVariables } from "../lib/context.js";
-import { SendEmailCommand } from "@aws-sdk/client-ses";
-import { GetObjectCommand } from "@aws-sdk/client-s3";
 import sql from "../db.js";
-import { ses, s3, S3_INBOUND_BUCKET } from "../lib/aws.js";
+import { INLINE_IMAGE_MIMES, isActiveMime, parseAttachmentMeta, s3Key } from "../lib/attachments.js";
+import { HttpError, readJson } from "../lib/http.js";
+import { deleteStoredObjects, getObjectBytes, type StoredEmailRef } from "../lib/storage.js";
+import { HOUR_MS } from "../lib/tokens.js";
 import { authMiddleware } from "../middleware/auth.js";
-import { serializeEmail } from "../serializers.js";
-import { INLINE_IMAGE_MIMES, s3Key, type AttachmentMeta } from "../lib/attachments.js";
-import { isCatchallSender } from "../lib/sender.js";
+import { rateLimit } from "../middleware/rate-limit.js";
+import { serializeEmail, serializeEmailSummary } from "../serializers.js";
+import { parseDraft, sendUserEmail } from "../services/outbound.js";
 
 const emails = new Hono<{ Variables: AppVariables }>();
 
 emails.use("*", authMiddleware);
 
-// GET /api/emails
-emails.get("/", async (c) => {
-  const userId = c.get("userId");
-  const domainFilter = c.req.query("domain");
-  const addressFilter = c.req.query("address");
-  const statusFilter = c.req.query("status");
-  const directionFilter = c.req.query("direction");
-  const searchFilter = c.req.query("search");
+const PAGE_SIZE = 50;
 
-  // Build dynamic query with numbered params ($1, $2, ...)
-  const joins: string[] = [];
-  const conditions: string[] = [];
-  const params: any[] = [];
-
-  conditions.push(`e.user_id = $${params.push(userId)}`);
-
-  if (domainFilter) {
-    joins.push("JOIN domains d ON e.domain_id = d.id");
-    conditions.push(`d.domain = $${params.push(domainFilter)}`);
-  }
-
-  if (addressFilter) {
-    conditions.push(`e.address = $${params.push(addressFilter)}`);
-  }
-
-  if (statusFilter === "read") {
-    conditions.push("e.is_read = true");
-  } else if (statusFilter === "unread") {
-    conditions.push("e.is_read = false");
-  }
-
-  if (directionFilter === "inbound" || directionFilter === "outbound") {
-    conditions.push(`e.direction = $${params.push(directionFilter)}`);
-  }
-
-  if (searchFilter) {
-    const like = `%${searchFilter}%`;
-    conditions.push(
-      `(e.subject ILIKE $${params.push(like)} OR e.from_addr ILIKE $${params.push(like)} OR e.to_addrs ILIKE $${params.push(like)})`
-    );
-  }
-
-  const queryStr = `SELECT e.* FROM emails e ${joins.join(" ")} WHERE ${conditions.join(" AND ")} ORDER BY e.created_at DESC`;
-  const result = await sql.unsafe(queryStr, params);
-
-  return c.json(result.map(serializeEmail));
+const sendLimit = rateLimit({
+  scope: "send",
+  windowMs: HOUR_MS,
+  max: Number(process.env.SEND_LIMIT_PER_HOUR) || 200,
+  key: (c) => c.get("userId"),
 });
 
+function searchCondition(term: string | undefined) {
+  if (!term) return sql``;
+  const like = `%${term.replace(/[\\%_]/g, "\\$&")}%`;
+  return sql`AND (e.subject ILIKE ${like} OR e.from_addr ILIKE ${like} OR e.from_name ILIKE ${like} OR e.to_addrs ILIKE ${like} OR e.body_text ILIKE ${like})`;
+}
+
+function folderCondition(folder: string | undefined) {
+  switch (folder) {
+    case "spam": return sql`AND e.is_spam`;
+    case "inbound": return sql`AND e.direction = 'inbound' AND NOT e.is_spam`;
+    case "outbound": return sql`AND e.direction = 'outbound'`;
+    default: return sql`AND NOT e.is_spam`;
+  }
+}
+
+function statusCondition(status: string | undefined) {
+  switch (status) {
+    case "read": return sql`AND e.is_read`;
+    case "unread": return sql`AND NOT e.is_read`;
+    case "failed": return sql`AND e.delivery_status IN ('bounced', 'soft_bounced', 'complained')`;
+    default: return sql``;
+  }
+}
+
+// Keyset cursor: "<timestamp>|<id>" of the last row, at full database precision.
+function cursorCondition(cursor: string | undefined) {
+  if (!cursor) return sql``;
+  const [timestamp, id] = cursor.split("|");
+  if (!timestamp || !id || Number.isNaN(Date.parse(timestamp))) throw new HttpError(400, "Invalid cursor");
+  return sql`AND (e.created_at, e.id) < (${timestamp}::text::timestamptz, ${id})`;
+}
+
+// GET /api/emails
+emails.get("/", async (c) => {
+  const { domain, address, folder, status, search, cursor } = c.req.query();
+  const rows = await sql`
+    SELECT e.id, e.direction, e.from_addr, e.from_name, e.to_addrs, e.subject, e.is_read, e.is_spam, e.created_at, e.address,
+           e.delivered_to, e.has_quarantined, e.delivery_status, e.forward_status, LEFT(e.body_text, 160) AS snippet,
+           CASE jsonb_typeof(e.attachments_meta) WHEN 'array' THEN jsonb_array_length(e.attachments_meta) ELSE 0 END AS attachment_count,
+           to_char(e.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
+    FROM emails e
+    WHERE e.user_id = ${c.get("userId")}
+      ${domain ? sql`AND e.domain_id IN (SELECT id FROM domains WHERE domain = ${domain})` : sql``}
+      ${address ? sql`AND e.address = ${address}` : sql``}
+      ${folderCondition(folder)} ${statusCondition(status)} ${searchCondition(search)} ${cursorCondition(cursor)}
+    ORDER BY e.created_at DESC, e.id DESC
+    LIMIT ${PAGE_SIZE + 1}
+  `;
+  const page = rows.slice(0, PAGE_SIZE);
+  const last = page.at(-1);
+  return c.json({
+    emails: page.map(serializeEmailSummary),
+    nextCursor: rows.length > PAGE_SIZE && last ? `${last.cursor_ts}|${last.id}` : null,
+  });
+});
+
+async function requireEmail(c: Context<{ Variables: AppVariables }>) {
+  const [email] = await sql`SELECT * FROM emails WHERE id = ${c.req.param("id")!} AND user_id = ${c.get("userId")}`;
+  if (!email) throw new HttpError(404, "Email not found");
+  return email;
+}
+
 // GET /api/emails/:id
-emails.get("/:id", async (c) => {
-  const userId = c.get("userId");
-  const emailId = c.req.param("id");
+emails.get("/:id", async (c) => c.json(serializeEmail(await requireEmail(c))));
 
-  const [email] = await sql`SELECT * FROM emails WHERE id = ${emailId} AND user_id = ${userId}`;
+const MAX_BULK = 200;
 
-  if (!email) {
-    return c.json({ error: "Email not found" }, 404);
+function parseIds(ids: unknown): string[] {
+  if (!Array.isArray(ids) || ids.length === 0 || ids.length > MAX_BULK || !ids.every((id) => typeof id === "string")) {
+    throw new HttpError(400, `Choose between 1 and ${MAX_BULK} emails`);
   }
+  return ids;
+}
 
-  if (!email.is_read) {
-    await sql`UPDATE emails SET is_read = true WHERE id = ${emailId} AND user_id = ${userId}`;
-    email.is_read = true;
-  }
-
-  return c.json(serializeEmail(email));
+// PUT /api/emails — read state and spam filing, for one or many emails.
+// Only received mail can be spam, so isSpam leaves sent mail as it is.
+emails.put("/", async (c) => {
+  const { ids, isRead, isSpam } = await readJson(c);
+  if (typeof isRead !== "boolean" && typeof isSpam !== "boolean") throw new HttpError(400, "Nothing to change");
+  const updated = await sql`
+    UPDATE emails SET
+      is_read = ${typeof isRead === "boolean" ? isRead : sql`is_read`},
+      is_spam = ${typeof isSpam === "boolean" ? sql`(direction = 'inbound' AND ${isSpam})` : sql`is_spam`}
+    WHERE id = ANY(${parseIds(ids)}) AND user_id = ${c.get("userId")}
+    RETURNING id
+  `;
+  return c.json({ updated: updated.length });
 });
 
 // POST /api/emails/send
-emails.post("/send", async (c) => {
-  const userId = c.get("userId");
-  const user = c.get("user") as any;
-  const body = await c.req.json();
-  const { from, to, cc, subject, bodyText, bodyHtml } = body;
-
-  if (!from || !to || !subject) {
-    return c.json({ error: "from, to, and subject are required" }, 400);
-  }
-
-  // Check suspended
+emails.post("/send", sendLimit, async (c) => {
+  const user = c.get("user");
   if (user.suspended_at) {
-    return c.json({ error: "Account suspended. Contact support." }, 403);
+    throw new HttpError(403, "Sending is suspended because too many recipients marked your mail as spam.");
   }
+  // Otherwise anyone could register with an address they don't own and relay.
+  if (!user.email_verified_at) throw new HttpError(403, "Please verify your email before sending.");
 
-  // Require a verified owner email. Without this, an attacker who
-  // registers as e.g. `admin@victim.com` can mint a JWT and immediately
-  // relay outbound mail (still constrained by SES sandbox, but real abuse
-  // surface in a shared self-host deploy).
-  if (!user.email_verified_at) {
-    return c.json({ error: "Please verify your email before sending." }, 403);
-  }
-
-  // Validate sender belongs to user
-  const fromDomain = from.split("@")[1];
-  const [domain] = await sql`
-    SELECT * FROM domains WHERE domain = ${fromDomain} AND user_id = ${userId} AND status = 'active'
-  `;
-
-  if (!domain) {
-    return c.json({ error: "Sender domain not verified or not found" }, 403);
-  }
-
-  let [addr] = await sql`
-    SELECT * FROM email_addresses WHERE address = ${from} AND domain_id = ${domain.id} AND is_catchall = false
-  `;
-
-  if (!addr && isCatchallSender(from, domain.domain)) {
-    [addr] = await sql`
-      SELECT * FROM email_addresses WHERE domain_id = ${domain.id} AND is_catchall = true AND is_active = true
-    `;
-  }
-
-  if (!addr) {
-    return c.json({ error: "Sender address not found" }, 403);
-  }
-
-  const toAddrs = Array.isArray(to) ? to : [to];
-  const ccAddrs = cc ? (Array.isArray(cc) ? cc : [cc]) : [];
-
-  const source = addr.display_name ? `${addr.display_name} <${from}>` : from;
-
-  let sesRes;
-  try {
-    sesRes = await ses.send(
-      new SendEmailCommand({
-        Source: source,
-        Destination: {
-          ToAddresses: toAddrs,
-          CcAddresses: ccAddrs.length > 0 ? ccAddrs : undefined,
-        },
-        Message: {
-          Subject: { Data: subject, Charset: "UTF-8" },
-          Body: {
-            ...(bodyHtml ? { Html: { Data: bodyHtml, Charset: "UTF-8" } } : {}),
-            ...(bodyText ? { Text: { Data: bodyText, Charset: "UTF-8" } } : {}),
-          },
-        },
-      })
-    );
-  } catch (err: any) {
-    // SES rejects on the send path — overwhelmingly because the account is
-    // still in the SES sandbox (recipient not verified). Without this catch
-    // the error bubbles up as an opaque 500; surface an actionable 4xx instead.
-    const name: string = err?.name ?? "SESError";
-    const detail: string = err?.message ?? "Failed to send email";
-
-    if (name === "MessageRejected" && /not verified/i.test(detail)) {
-      return c.json(
-        {
-          error:
-            "Recipient address isn't verified. Your AWS account is in the SES sandbox, which only allows sending to verified addresses. Verify the recipient in SES (Console → SES → Verified identities), or request production access to send to anyone.",
-        },
-        422
-      );
-    }
-    if (name === "AccountSendingPausedException") {
-      return c.json({ error: "SES has paused sending for this account — check the SES console." }, 422);
-    }
-    if (/throttl/i.test(name) || name === "TooManyRequestsException") {
-      return c.json({ error: "SES is rate-limiting sends right now. Try again in a moment." }, 429);
-    }
-
-    console.error("[emails/send] SES send failed:", name, detail);
-    return c.json({ error: `Failed to send via SES: ${detail}` }, 502);
-  }
-
-  const emailId = crypto.randomUUID();
-  await sql`
-    INSERT INTO emails (id, user_id, domain_id, address, direction, from_addr, to_addrs, cc_addrs, subject, body_text, body_html, is_read, ses_message_id)
-    VALUES (${emailId}, ${userId}, ${domain.id}, ${from}, 'outbound', ${from}, ${JSON.stringify(toAddrs)}, ${JSON.stringify(ccAddrs)}, ${subject}, ${bodyText || ""}, ${bodyHtml || ""}, true, ${sesRes.MessageId || null})
-  `;
-
-  const [created] = await sql`SELECT * FROM emails WHERE id = ${emailId}`;
-  return c.json(serializeEmail(created), 201);
+  const email = await sendUserEmail(user.id, parseDraft(await readJson(c)));
+  return c.json(serializeEmail(email), 201);
 });
 
 // GET /api/emails/:id/attachments/:idx
 //
-// Streams a single attachment from S3 with a defense-in-depth header set:
-//
-//   - Content-Disposition: attachment (always — opt-in to inline only for
-//     verified image MIMEs, and never for active content)
-//   - X-Content-Type-Options: nosniff (block browser MIME sniffing)
-//   - Content-Security-Policy: default-src 'none'; sandbox (HTML/SVG that
-//     slips through would still execute in a null origin sandbox)
-//   - Referrer-Policy: no-referrer
-//   - HTML/SVG content is force-served as text/plain regardless of disposition
-//   - RFC 6266 filename* for unicode filenames + ASCII fallback
-//
-// Owner check happens via the user_id join — no UUID-guessing access.
+// Attachments are hostile input. They download by default (inline only for
+// verified image types), active content is served as text/plain, and the
+// response is sandboxed in case a browser renders it anyway.
 emails.get("/:id/attachments/:idx", async (c) => {
-  const userId = c.get("userId");
-  const emailId = c.req.param("id");
-  const idx = parseInt(c.req.param("idx"), 10);
+  const email = await requireEmail(c);
+  const idx = Number(c.req.param("idx"));
+  const att = parseAttachmentMeta(email.attachments_meta).find((a) => a.idx === idx);
+  if (!att) throw new HttpError(404, "Attachment not found");
 
-  if (!Number.isInteger(idx) || idx < 0) {
-    return c.json({ error: "Invalid attachment index" }, 400);
-  }
+  // Derived from the authenticated user, never read from stored metadata, so
+  // tampered metadata can't point at another user's files.
+  const key = s3Key(c.get("userId"), email.id, idx);
+  const body = await getObjectBytes(key).catch((err) => {
+    console.error(`[emails] S3 fetch failed for ${key}:`, err);
+    return null;
+  });
+  if (!body) throw new HttpError(502, "Attachment unavailable");
 
-  const [email] = await sql`SELECT attachments_meta FROM emails WHERE id = ${emailId} AND user_id = ${userId}`;
-  if (!email) return c.json({ error: "Email not found" }, 404);
+  const inline =
+    c.req.query("inline") === "1" && att.isInline && !att.quarantined && INLINE_IMAGE_MIMES.has(att.contentType);
+  const asciiName = att.filename.replace(/[^\x20-\x7e]|["\\]/g, "_");
 
-  const list: AttachmentMeta[] = Array.isArray(email.attachments_meta)
-    ? email.attachments_meta
-    : (email.attachments_meta ? JSON.parse(email.attachments_meta) : []);
-
-  const att = list.find((a) => a.idx === idx);
-  if (!att) return c.json({ error: "Attachment not found" }, 404);
-
-  // Honor ?inline=1 only if both the stored metadata says it's safe-to-inline
-  // and the request asks for it. Anything else falls through to attachment.
-  const wantsInline = c.req.query("inline") === "1";
-  const allowInline = wantsInline && att.isInline && INLINE_IMAGE_MIMES.has(att.contentType) && !att.quarantined;
-
-  // Re-derive the S3 key from the authenticated (userId, emailId, idx) tuple
-  // rather than trusting the stored value in attachments_meta. The current
-  // write path is webhook-only, but treating the stored key as authoritative
-  // would convert any future user-writable code path on attachments_meta
-  // into a cross-tenant read primitive. One-line defense in depth.
-  const key = s3Key(userId, emailId, idx);
-
-  let body: Buffer;
-  try {
-    const obj = await s3.send(new GetObjectCommand({ Bucket: S3_INBOUND_BUCKET, Key: key }));
-    const bytes = await obj.Body?.transformToByteArray();
-    if (!bytes) return c.json({ error: "Attachment payload empty" }, 500);
-    body = Buffer.from(bytes);
-  } catch (err) {
-    console.error(`[emails/attachments] S3 fetch failed for ${key}:`, err);
-    return c.json({ error: "Attachment unavailable" }, 502);
-  }
-
-  // Decide the Content-Type we serve under. Active content (HTML/SVG/JS)
-  // gets force-downgraded to text/plain so a browser cannot render it even
-  // if a determined user strips the Content-Disposition header.
-  const isActive = /^(text\/html|image\/svg|application\/xhtml|application\/(x-)?javascript|text\/javascript)/i.test(att.contentType);
-  const servedType = isActive ? "text/plain; charset=utf-8" : att.contentType;
-
-  // RFC 6266: ASCII-safe fallback + UTF-8 percent-encoded variant.
-  const asciiSafe = att.filename.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
-  const utf8Encoded = encodeURIComponent(att.filename);
-  const disposition = `${allowInline ? "inline" : "attachment"}; filename="${asciiSafe}"; filename*=UTF-8''${utf8Encoded}`;
-
-  return new Response(new Uint8Array(body.buffer, body.byteOffset, body.byteLength) as unknown as BodyInit, {
-    status: 200,
+  return new Response(new Uint8Array(body), {
     headers: {
-      "Content-Type": servedType,
-      "Content-Length": body.byteLength.toString(),
-      "Content-Disposition": disposition,
-      "X-Content-Type-Options": "nosniff",
+      "Content-Type": isActiveMime(att.contentType) ? "text/plain; charset=utf-8" : att.contentType,
+      "Content-Disposition": `${inline ? "inline" : "attachment"}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(att.filename)}`,
       "Content-Security-Policy": "default-src 'none'; sandbox; frame-ancestors 'none'",
-      "Referrer-Policy": "no-referrer",
       "Cache-Control": "private, no-store",
-      "X-Download-Options": "noopen",
     },
   });
 });
 
-// DELETE /api/emails/:id
-emails.delete("/:id", async (c) => {
-  const userId = c.get("userId");
-  const emailId = c.req.param("id");
-
-  const [email] = await sql`SELECT * FROM emails WHERE id = ${emailId} AND user_id = ${userId}`;
-
-  if (!email) {
-    return c.json({ error: "Email not found" }, 404);
-  }
-
-  await sql`DELETE FROM emails WHERE id = ${emailId}`;
-  return c.json({ message: "Email deleted" });
+// POST /api/emails/delete — a DELETE with a body isn't reliable through proxies
+emails.post("/delete", async (c) => {
+  const { ids } = await readJson(c);
+  const deleted = await sql<StoredEmailRef[]>`
+    DELETE FROM emails WHERE id = ANY(${parseIds(ids)}) AND user_id = ${c.get("userId")}
+    RETURNING id, user_id, s3_key, attachments_meta
+  `;
+  await deleteStoredObjects([...deleted]);
+  return c.json({ deleted: deleted.length });
 });
 
 export default emails;

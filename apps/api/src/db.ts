@@ -9,7 +9,8 @@ if (!process.env.DATABASE_URL) {
 // Compose service names like `postgres` — no TLD means no public CA chain).
 function shouldUseSsl(url: string): boolean | { rejectUnauthorized: false } {
   if (/[?&]sslmode=disable\b/.test(url)) return false;
-  if (/[?&]sslmode=(require|verify-ca|verify-full|prefer)\b/.test(url)) return { rejectUnauthorized: false };
+  if (/[?&]sslmode=verify-(ca|full)\b/.test(url)) return true;
+  if (/[?&]sslmode=(require|prefer)\b/.test(url)) return { rejectUnauthorized: false };
   const isLocal = /(@|\/)(localhost|127\.0\.0\.1|0\.0\.0\.0)(:|\/)/.test(url) || url.startsWith("postgres://localhost") || url.includes("host=/");
   if (isLocal) return false;
   try {
@@ -133,6 +134,19 @@ export async function initDb() {
   // token cannot survive a credential rotation event.
   await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 0`;
 
+  // is_operator: see lib/operator.ts. The oldest account gets it only when the
+  // column is added. Doing that on every boot would promote someone else after
+  // the operator deleted their account.
+  await sql.begin(async (tx) => {
+    const [column] = await tx`
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = current_schema() AND table_name = 'users' AND column_name = 'is_operator'
+    `;
+    if (column) return;
+    await tx`ALTER TABLE users ADD COLUMN is_operator BOOLEAN NOT NULL DEFAULT false`;
+    await tx`UPDATE users SET is_operator = true WHERE id = (SELECT id FROM users ORDER BY created_at ASC, id ASC LIMIT 1)`;
+  });
+
   await sql`ALTER TABLE email_addresses ADD COLUMN IF NOT EXISTS display_name TEXT`;
   // forwarding_verified_at: set when the destination address completes
   // double-opt-in. The inbound webhook refuses to relay unless this is
@@ -161,6 +175,26 @@ export async function initDb() {
   await sql`ALTER TABLE emails ADD COLUMN IF NOT EXISTS attachments_meta JSONB NOT NULL DEFAULT '[]'::jsonb`;
   await sql`ALTER TABLE emails ADD COLUMN IF NOT EXISTS has_quarantined BOOLEAN NOT NULL DEFAULT false`;
 
+  // Outbound: what SES told us about a sent email (see services/delivery.ts).
+  // Inbound: spam/auth verdicts, the actual recipient behind a catch-all, and
+  // what happened to the forwarded copy.
+  await sql`
+    ALTER TABLE emails
+      ADD COLUMN IF NOT EXISTS delivery_status TEXT,
+      ADD COLUMN IF NOT EXISTS delivery_detail TEXT,
+      ADD COLUMN IF NOT EXISTS delivery_updated_at TIMESTAMPTZ,
+      ADD COLUMN IF NOT EXISTS rfc_message_id TEXT,
+      ADD COLUMN IF NOT EXISTS from_name TEXT,
+      ADD COLUMN IF NOT EXISTS reply_to TEXT,
+      ADD COLUMN IF NOT EXISTS delivered_to TEXT,
+      ADD COLUMN IF NOT EXISTS is_spam BOOLEAN NOT NULL DEFAULT false,
+      ADD COLUMN IF NOT EXISTS auth_results JSONB,
+      ADD COLUMN IF NOT EXISTS forward_status TEXT,
+      ADD COLUMN IF NOT EXISTS forward_detail TEXT,
+      ADD COLUMN IF NOT EXISTS forward_message_id TEXT
+  `;
+  await sql`ALTER TABLE domains ADD COLUMN IF NOT EXISTS delivery_tracking BOOLEAN NOT NULL DEFAULT false`;
+
   // Migrations: drop legacy billing columns and waitlist table
   await sql`ALTER TABLE users DROP COLUMN IF EXISTS plan`;
   await sql`ALTER TABLE users DROP COLUMN IF EXISTS ls_customer_id`;
@@ -184,6 +218,7 @@ export async function initDb() {
   const uniqueIndexes: Array<[string, string]> = [
     ["domains_domain_unique", `CREATE UNIQUE INDEX IF NOT EXISTS domains_domain_unique ON domains(domain)`],
     ["emails_message_address_unique", `CREATE UNIQUE INDEX IF NOT EXISTS emails_message_address_unique ON emails(ses_message_id, address)`],
+    ["email_addresses_address_unique", `CREATE UNIQUE INDEX IF NOT EXISTS email_addresses_address_unique ON email_addresses(LOWER(address))`],
   ];
   for (const [name, ddl] of uniqueIndexes) {
     try {
@@ -197,6 +232,8 @@ export async function initDb() {
   // Non-unique, so they never fail on data. Cover the inbox list, the inbound
   // routing lookups, complaint counting, and the per-domain relation fetches.
   await sql`CREATE INDEX IF NOT EXISTS emails_user_created_idx ON emails(user_id, created_at DESC)`;
+  await sql`CREATE INDEX IF NOT EXISTS emails_forward_message_idx ON emails(forward_message_id) WHERE forward_message_id IS NOT NULL`;
+  await sql`CREATE INDEX IF NOT EXISTS emails_s3_key_idx ON emails(s3_key) WHERE s3_key IS NOT NULL`;
   await sql`CREATE INDEX IF NOT EXISTS emails_domain_idx ON emails(domain_id)`;
   await sql`CREATE INDEX IF NOT EXISTS email_addresses_address_idx ON email_addresses(address)`;
   await sql`CREATE INDEX IF NOT EXISTS email_addresses_domain_idx ON email_addresses(domain_id)`;

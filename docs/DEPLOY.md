@@ -99,7 +99,7 @@ The SPA has three build modes, set at build time via `VITE_MODE`:
 | Mode | `/` shows | Landing | Demo (`/demo`) | API needed? | Use case |
 |---|---|---|---|---|---|
 | `app` (default) | redirects to `/login` | no | no | yes | Strict private self-host. **Only the real inbox** — no public landing, no demo. This is the install build. |
-| `public` | the landing page | yes | yes | yes | Public landing + private app on one domain. The landing has no Sign In link; the owner bookmarks `/login` to reach the dashboard. (`selfinbox.ozersubasi.com`'s model.) |
+| `public` | the landing page | yes | yes | yes | Public landing + private app on one domain. The landing has no Sign In link; the owner bookmarks `/login` to reach the inbox. (`selfinbox.ozersubasi.com`'s model.) |
 | `marketing` | the landing page | yes | yes | no | Pure static landing + demo. No app, no login, no backend — host on Cloudflare Pages / Netlify / S3. |
 
 The landing and the mock-data demo always travel together: they ship in `public` and `marketing`, and are completely absent from the `app` (install) build — Vite tree-shakes both out when `VITE_MODE=app`.
@@ -112,7 +112,7 @@ Build with the `public` flag and deploy normally (Dockerfile, Railway, your VPS)
 docker build --build-arg VITE_MODE=public -t selfinbox .
 ```
 
-Visitors hitting `/` see the marketing landing. The owner navigates to `/login` directly (or bookmarks `/dashboard`, `/inbox`, etc.) — once authenticated, `/` redirects to `/dashboard`. Set a strong password and keep `REGISTRATION_ENABLED=false` so the login URL alone doesn't grant access.
+Visitors hitting `/` see the marketing landing. The owner navigates to `/login` directly (or bookmarks `/inbox`) — once authenticated, `/` redirects to `/inbox`. Set a strong password and keep `REGISTRATION_ENABLED=false` so the login URL alone doesn't grant access.
 
 ### `marketing` — pure static landing
 
@@ -144,10 +144,12 @@ subscriptions get added. Confirm they show `Confirmed` (below).
 
 ## Post-deploy checklist
 
-- [ ] `APP_URL` matches your public URL (used for email links + OAuth + SNS subscriptions)
+- [ ] `APP_URL` matches your public URL (used for email links + SNS subscriptions)
 - [ ] Re-ran `setup-aws.sh` from the public HTTPS URL so SNS subscriptions exist
+- [ ] `SNS_FEEDBACK_TOPIC_ARN` and `SNS_ALLOWED_TOPIC_ARNS` are set on the host (the script prints them)
+- [ ] `TRUST_PROXY` is set if a proxy sits in front (Railway: `1`)
 - [ ] DNS for the app domain resolves and TLS works
 - [ ] SES sandbox decision made — either out of sandbox (production access granted), or each recipient address verified via `aws ses verify-email-identity` (sending to unverified addresses 4xxs in sandbox)
 - [ ] SNS subscriptions show `Confirmed` (not `PendingConfirmation`) in the AWS console
-- [ ] First test send from the dashboard arrives at your inbox
+- [ ] First test send from the web app arrives at your inbox
 - [ ] First test inbound arrives at a verified domain → shows up in `/inbox`

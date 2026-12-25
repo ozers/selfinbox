@@ -2,10 +2,10 @@
 # Provisions the AWS resources Selfinbox needs:
 #   - S3 bucket for inbound raw emails
 #   - Bucket policy that lets SES PutObject
-#   - SNS topics: inbound, bounce, complaint
+#   - SNS topics: inbound mail, delivery feedback (bounce / complaint / delivery)
 #   - SNS subscriptions to the API webhook URLs
 #   - IAM user + access key with least-privilege policy
-#   - SES receipt rule set + receipt rule (S3 + SNS action)
+#   - SES receipt rule set + receipt rule (S3 action that notifies SNS)
 #
 # Idempotent: re-running skips anything that already exists.
 # Does NOT touch your existing AWS resources unless they collide on name.
@@ -135,6 +135,11 @@ else
       --create-bucket-configuration LocationConstraint="$AWS_REGION" >/dev/null
   fi
   aws s3api put-bucket-versioning --bucket "$S3_BUCKET" --versioning-configuration Status=Enabled
+  # Versioning keeps deleted objects around. Expire them, so mail deleted in the
+  # app is really gone after 30 days. Only set on a bucket we created: this call
+  # replaces every lifecycle rule on the bucket.
+  aws s3api put-bucket-lifecycle-configuration --bucket "$S3_BUCKET" --lifecycle-configuration \
+    '{"Rules":[{"ID":"selfinbox-expire-deleted","Status":"Enabled","Filter":{},"NoncurrentVersionExpiration":{"NoncurrentDays":30}}]}'
 fi
 
 # Block all public access — the only writer is SES (via the bucket policy
@@ -176,6 +181,8 @@ INBOUND_ARN=$(create_topic "$SNS_INBOUND")
 BOUNCE_ARN=$(create_topic "$SNS_BOUNCE")
 green "[ok] SNS inbound:  $INBOUND_ARN"
 green "[ok] SNS bounce:   $BOUNCE_ARN"
+set_env SNS_ALLOWED_TOPIC_ARNS "$INBOUND_ARN,$BOUNCE_ARN"
+set_env SNS_FEEDBACK_TOPIC_ARN "$BOUNCE_ARN"
 
 # ─── 3. SNS subscriptions to webhook URLs ─────────────────────────────────────
 subscribe() {
@@ -211,12 +218,12 @@ IAM_POLICY=$(cat <<EOF
   "Statement": [
     {
       "Effect": "Allow",
-      "Action": ["ses:SendEmail", "ses:SendRawEmail", "ses:VerifyDomainIdentity", "ses:VerifyDomainDkim", "ses:GetIdentityVerificationAttributes", "ses:GetIdentityDkimAttributes", "ses:DeleteIdentity"],
+      "Action": ["ses:SendEmail", "ses:SendRawEmail", "ses:VerifyDomainIdentity", "ses:VerifyDomainDkim", "ses:GetIdentityVerificationAttributes", "ses:GetIdentityDkimAttributes", "ses:DeleteIdentity", "ses:SetIdentityNotificationTopic"],
       "Resource": "*"
     },
     {
       "Effect": "Allow",
-      "Action": ["s3:GetObject", "s3:PutObject"],
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
       "Resource": "arn:aws:s3:::${S3_BUCKET}/*"
     }
   ]
@@ -269,7 +276,9 @@ else
   yellow "[warn] Active SES rule set is '$ACTIVE_RULESET', not '$RULE_SET'. Activate manually if you want Selfinbox to receive mail."
 fi
 
-# Receipt rule — wildcard recipients, S3 then SNS notification
+# Receipt rule — wildcard recipients. The S3 action publishes the notification
+# itself. Don't add a separate SNSAction: that one embeds the whole message, and
+# SES bounces anything over 150 KB back to the sender.
 RULE_JSON=$(cat <<EOF
 {
   "Name": "${RULE_NAME}",
@@ -278,8 +287,7 @@ RULE_JSON=$(cat <<EOF
   "TlsPolicy": "Optional",
   "Recipients": [],
   "Actions": [
-    { "S3Action": { "BucketName": "${S3_BUCKET}", "ObjectKeyPrefix": "incoming/" } },
-    { "SNSAction": { "TopicArn": "${INBOUND_ARN}", "Encoding": "UTF-8" } }
+    { "S3Action": { "BucketName": "${S3_BUCKET}", "ObjectKeyPrefix": "incoming/", "TopicArn": "${INBOUND_ARN}" } }
   ]
 }
 EOF
@@ -299,15 +307,17 @@ echo
 cat <<EOF
 Next steps:
 
-  1. AWS_REGION + S3_INBOUND_BUCKET were written to apps/api/.env for you:
+  1. These were written to apps/api/.env. If the app runs somewhere else
+     (Railway, Fly, ...), set them there too:
        AWS_REGION=$AWS_REGION
        S3_INBOUND_BUCKET=$S3_BUCKET
-     (If you skipped .env, set them manually before booting.)
+       SNS_ALLOWED_TOPIC_ARNS=$INBOUND_ARN,$BOUNCE_ARN
+       SNS_FEEDBACK_TOPIC_ARN=$BOUNCE_ARN
 
-  2. Verify your sending domain in SES (one-time, per region):
-       Console → SES → Verified identities → Create identity → Domain
-       (or: aws ses verify-domain-identity --domain yourdomain.com)
-     Add the printed DKIM CNAMEs to your DNS.
+  2. Verify the domain of FROM_EMAIL in SES (one-time, per region), so the
+     verification and password reset mails can be sent:
+       aws ses verify-domain-identity --domain yourdomain.com
+     Or add that domain in the app, which does the same.
 
   3. Decide what to do about the SES sandbox. New accounts start in the
      sandbox — receiving works fine either way, sandbox only limits sending:
@@ -320,11 +330,6 @@ Next steps:
        Console → SES → Account dashboard → Request production access
        (approval takes a few hours)
 
-  4. Bind your bounce/complaint topic to your verified identities:
-       aws ses set-identity-notification-topic --identity yourdomain.com \\
-         --notification-type Bounce --sns-topic $BOUNCE_ARN
-       aws ses set-identity-notification-topic --identity yourdomain.com \\
-         --notification-type Complaint --sns-topic $BOUNCE_ARN
-
-  5. Start the API. SNS subscriptions auto-confirm on first webhook hit.
+  4. Start the API. SNS subscriptions auto-confirm on the first webhook hit, and
+     bounce / complaint / delivery tracking is enabled for every active domain.
 EOF

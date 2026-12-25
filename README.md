@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Run your own email service on AWS in an afternoon</strong><br>
-  <sub>Send and receive mail at any number of <code>you@yourdomain.com</code> addresses — with a web inbox, per-domain SMTP credentials, and automatic DKIM/SPF/DMARC</sub>
+  <sub>Send and receive mail at any number of <code>you@yourdomain.com</code> addresses — with a web inbox, delivery tracking, spam filtering, and automatic DKIM/SPF/DMARC</sub>
 </p>
 
 <p align="center">
@@ -32,10 +32,10 @@
 ---
 
 <p align="center">
-  <img src="docs/images/dashboard.png" alt="Selfinbox dashboard — domains, addresses, sent/received stats, recent activity" width="840">
+  <img src="docs/images/inbox.png" alt="The inbox: folders and addresses, a list of emails, and an open email beside it" width="840">
 </p>
 <p align="center">
-  <img src="docs/images/inbox.png" alt="Unified inbox across all your domains" width="415">
+  <img src="docs/images/domains.png" alt="Your domains, with emails received and sent per day" width="415">
   <img src="docs/images/domain-dns.png" alt="Auto-generated MX / SPF / DKIM / DMARC records, verified" width="415">
 </p>
 <p align="center">
@@ -51,7 +51,6 @@ The privacy of self-hosting — your data, your DB, your domain — without runn
 Use it for:
 
 - Custom-domain inboxes for personal projects (`hello@mysidehustle.com`)
-- App transactional email with per-app SMTP credentials
 - Family / small-team shared infra — one deploy, many users, many domains
 - Forwarding-only setups (`*@yourdomain.com` → your real inbox)
 
@@ -60,10 +59,12 @@ Use it for:
 ## Features
 
 - **Receive** — SES → S3 → SNS webhook, parsed and stored. Per-address forwarding and per-domain catch-all.
-- **Send** — compose from the web inbox or via per-domain SMTP credentials (Gmail "Send as", Apple Mail, Thunderbird guides included).
+- **Spam & forgery** — SES spam, virus and SPF/DKIM/DMARC results decide what goes to Spam. Spam is never forwarded.
+- **Send** — compose, reply and forward from the web inbox, with threading and attachments on forwards.
+- **Delivery tracking** — every sent mail shows whether it was delivered, bounced (with the server's reason) or reported as spam.
 - **Auto DNS** — generates MX / SPF / DKIM / DMARC per domain, polls until verified. Optional one-click Cloudflare provisioning.
-- **Dashboard** — unread counts, 14-day sparklines, recent activity, pending-verification banners.
-- **Bounces & complaints** — wired to SES notifications; hard bounces auto-deactivate addresses.
+- **Inbox** — list and message side by side, keyboard shortcuts, bulk actions, search, light and dark. 30-day sent and received counts on the Domains page.
+- **Abuse protection** — domain ownership checks, hourly send limits, and suspension after repeated spam complaints.
 - **Multi-tenant** — users, domains, addresses, catch-alls isolated by `user_id`.
 - **Single process** — one Node server, Postgres, AWS. No queue, no Redis.
 
@@ -88,7 +89,7 @@ docker compose up --build -d
 docker compose run --rm app node scripts/create-user.mjs
 ```
 
-Open <http://localhost:3001> → add a domain in the dashboard → paste the generated DNS records at your registrar → done.
+Open <http://localhost:3001> → add a domain in the web app → paste the generated DNS records at your registrar → done.
 
 > ⚠️ Run `setup-aws.sh` as an **IAM user, not the account root** (it refuses root) — it needs an admin or the scoped [provisioner policy](docs/iam-provisioner-policy.json).
 

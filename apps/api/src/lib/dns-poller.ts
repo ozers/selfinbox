@@ -1,56 +1,28 @@
-import { GetIdentityVerificationAttributesCommand } from "@aws-sdk/client-ses";
 import sql from "../db.js";
-import { ses } from "./aws.js";
-import { verifyDomainDns } from "./dns-verify.js";
+import { checkDomain } from "../services/domains.js";
 
-async function pollPendingDomains() {
-  const pending = await sql`SELECT * FROM domains WHERE status = 'pending'`;
+const EXPIRE_AFTER_DAYS = 30;
 
-  if (pending.length === 0) return;
-
+async function pollPendingDomains(): Promise<void> {
+  await sql`
+    UPDATE domains SET status = 'failed'
+    WHERE status = 'pending' AND created_at < NOW() - make_interval(days => ${EXPIRE_AFTER_DAYS})
+  `;
+  const pending = await sql`SELECT id, domain, status FROM domains WHERE status = 'pending'`;
   for (const domain of pending) {
     try {
-      // Auto-expire domains pending for more than 30 days
-      const createdAt = new Date(domain.created_at);
-      const daysPending = (Date.now() - createdAt.getTime()) / (1000 * 60 * 60 * 24);
-      if (daysPending > 30) {
-        await sql`UPDATE domains SET status = 'failed' WHERE id = ${domain.id}`;
-        console.log(`[dns-poller] Domain ${domain.domain} expired after 30 days`);
-        continue;
-      }
-
-      const records = await sql`SELECT * FROM dns_records WHERE domain_id = ${domain.id}`;
-      const dnsResults = await verifyDomainDns(domain.domain, records as any[]);
-
-      await Promise.all(
-        dnsResults.map((result) =>
-          sql`UPDATE dns_records SET verified = ${result.verified} WHERE id = ${result.id}`
-        )
-      );
-
-      const allDnsVerified = dnsResults.every((r) => r.verified);
-      if (!allDnsVerified) continue;
-
-      // DNS is all green — check SES
-      const sesStatus = await ses.send(
-        new GetIdentityVerificationAttributesCommand({ Identities: [domain.domain] })
-      );
-      const attrs = sesStatus.VerificationAttributes?.[domain.domain];
-      const sesVerified = attrs?.VerificationStatus === "Success";
-
-      if (sesVerified) {
-        await sql`UPDATE domains SET status = 'active' WHERE id = ${domain.id}`;
-        console.log(`[dns-poller] Domain ${domain.domain} is now active`);
-      }
+      if (await checkDomain(domain as any)) console.log(`[dns-poller] ${domain.domain} is now active`);
     } catch (err) {
-      console.error(`[dns-poller] Error checking ${domain.domain}:`, err);
+      console.error(`[dns-poller] checking ${domain.domain} failed:`, (err as Error).message);
     }
   }
 }
 
-export function startDnsPoller(intervalMs = 30_000) {
-  pollPendingDomains().catch(console.error);
-  const id = setInterval(() => pollPendingDomains().catch(console.error), intervalMs);
-  console.log(`[dns-poller] Started (interval: ${intervalMs / 1000}s)`);
-  return id;
+export function startDnsPoller(intervalMs = 30_000): void {
+  // Re-armed after each run so slow DNS can't stack up overlapping polls.
+  const run = () =>
+    pollPendingDomains()
+      .catch((err) => console.error("[dns-poller] run failed:", err))
+      .finally(() => setTimeout(run, intervalMs));
+  void run();
 }

@@ -1,319 +1,285 @@
-import { Hono } from "hono";
+import crypto from "node:crypto";
+import { Hono, type Context } from "hono";
 import type { AppVariables } from "../lib/context.js";
-import {
-  VerifyDomainIdentityCommand,
-  VerifyDomainDkimCommand,
-  DeleteIdentityCommand,
-  GetIdentityVerificationAttributesCommand,
-} from "@aws-sdk/client-ses";
 import sql from "../db.js";
-import { ses, SES_REGION } from "../lib/aws.js";
-import { verifyDomainDns } from "../lib/dns-verify.js";
-import { authMiddleware } from "../middleware/auth.js";
-import { serializeDomain, serializeAddress } from "../serializers.js";
-import { encrypt } from "../lib/secret-box.js";
-import { sendEmail, addressVerifyBody } from "../lib/send-email.js";
+import { createCloudflareDnsRecords } from "../lib/cloudflare-dns.js";
+import { smtpRelay } from "../lib/config.js";
+import { HttpError, readJson } from "../lib/http.js";
+import { isOperator } from "../lib/operator.js";
+import { deleteStoredObjects, type StoredEmailRef } from "../lib/storage.js";
+import { generateToken, hashToken, HOUR_MS } from "../lib/tokens.js";
 import { track } from "../lib/track.js";
-import { createHash, randomBytes } from "node:crypto";
+import { normalizeDomain, normalizeEmail, normalizeLocalPart, sanitizeDisplayName } from "../lib/validate.js";
+import { authMiddleware } from "../middleware/auth.js";
+import { rateLimit } from "../middleware/rate-limit.js";
+import { serializeAddress, serializeDomain, serializeSmtp } from "../serializers.js";
+import { checkDomain, createDomain, releaseIdentity, rotateSmtpCredentials } from "../services/domains.js";
+import { sendForwardingConfirmationMail } from "../services/system-mail.js";
+
+type AppContext = Context<{ Variables: AppVariables }>;
 
 const domains = new Hono<{ Variables: AppVariables }>();
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+// ── Forwarding confirmation (public: opened from an email, no session) ───────
 
-// Strip RFC 5322 mailbox-syntax specials and bidi controls from a display
-// name before it gets interpolated into an outbound `From` Source. Without
-// this, a sender can register `display_name = "Bank <security@bank.com>"`
-// and have lenient MUAs render the spoofed angle-addr as the From line.
-function sanitizeDisplayName(raw: unknown): string | null {
-  if (raw === null || raw === undefined) return null;
-  if (typeof raw !== "string") return null;
-  let s = raw.normalize("NFKC");
-  // Drop control chars + bidi overrides (U+202A..U+202E, U+2066..U+2069).
-  s = s.replace(/[\x00-\x1f\x7f‪-‮⁦-⁩]/g, "");
-  // Strip RFC 5322 specials that would let the value smuggle a second
-  // address or break out of the phrase context.
-  s = s.replace(/[<>"\\;,()\[\]:@]/g, "");
-  s = s.replace(/\s+/g, " ").trim();
-  if (!s) return null;
-  return s.slice(0, 100);
-}
+const confirmLimit = rateLimit({ scope: "confirm-forwarding", windowMs: HOUR_MS, max: 30 });
 
-function generateForwardingToken() {
-  const raw = randomBytes(32).toString("hex");
-  const hash = createHash("sha256").update(raw).digest("hex");
-  return { raw, hash };
-}
+domains.post("/forwarding/confirm", confirmLimit, async (c) => {
+  const { token } = await readJson(c);
+  if (typeof token !== "string" || !token) throw new HttpError(400, "Token is required");
 
-async function startForwardingVerification(
-  addressId: string,
-  forwardingTarget: string,
-  sourceAddress: string,
-) {
-  // Invalidate any prior pending tokens for this address before issuing a
-  // new one. Prevents a previously-leaked link from confirming a freshly
-  // re-targeted forwarder.
-  await sql`DELETE FROM forwarding_tokens WHERE address_id = ${addressId} AND used_at IS NULL`;
-  const { raw, hash } = generateForwardingToken();
-  const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
-  await sql`
-    INSERT INTO forwarding_tokens (id, address_id, target_email, token_hash, expires_at)
-    VALUES (${crypto.randomUUID()}, ${addressId}, ${forwardingTarget}, ${hash}, ${expiresAt})
-  `;
-  sendEmail(forwardingTarget, "Confirm email forwarding", addressVerifyBody(raw, sourceAddress)).catch((err) =>
-    console.error("[domains/forwarding] confirmation send failed:", err?.message ?? err),
-  );
-}
-
-// Public confirmation endpoint — clicked from the email. Marks the
-// forwarding destination as verified and lets inbound emails relay.
-//
-// Mounted before the authMiddleware so it does not require a session.
-domains.get("/forwarding/confirm", async (c) => {
-  const token = c.req.query("token");
-  if (!token) return c.json({ error: "Token is required" }, 400);
-
-  const tokenHash = createHash("sha256").update(token).digest("hex");
-  const [record] = await sql`
-    SELECT * FROM forwarding_tokens WHERE token_hash = ${tokenHash} AND used_at IS NULL
-  `;
-  if (!record) return c.json({ error: "Invalid or expired token" }, 400);
-  if (new Date(record.expires_at) < new Date()) {
-    return c.json({ error: "Token has expired" }, 400);
-  }
-
-  await sql.begin(async (tx) => {
-    // Re-check inside the transaction in case the target was changed
-    // between when the link was issued and clicked — only confirm if the
-    // address still forwards to the same target.
-    const [addr] = await tx`SELECT forwarding_to FROM email_addresses WHERE id = ${record.address_id}`;
-    if (!addr || addr.forwarding_to !== record.target_email) {
-      throw new Error("Forwarding target changed before confirmation");
-    }
-    await tx`UPDATE email_addresses SET forwarding_verified_at = NOW() WHERE id = ${record.address_id}`;
-    await tx`UPDATE forwarding_tokens SET used_at = NOW() WHERE id = ${record.id}`;
-  }).catch((err) => {
-    console.warn("[domains/forwarding] confirm aborted:", err?.message ?? err);
+  // Matching on target_email means a link issued for a previous destination
+  // can't confirm the current one.
+  const confirmed = await sql.begin(async (tx) => {
+    const [record] = await tx`
+      UPDATE forwarding_tokens SET used_at = NOW()
+      WHERE token_hash = ${hashToken(token)} AND used_at IS NULL AND expires_at > NOW()
+      RETURNING address_id, target_email
+    `;
+    if (!record) return null;
+    const [address] = await tx`
+      UPDATE email_addresses SET forwarding_verified_at = NOW()
+      WHERE id = ${record.address_id} AND forwarding_to = ${record.target_email}
+      RETURNING address
+    `;
+    return address ?? null;
   });
-
-  return c.json({ message: "Forwarding confirmed" });
+  if (!confirmed) throw new HttpError(400, "This link is invalid, expired, or already used.");
+  return c.json({ address: confirmed.address });
 });
+
+// Links in mails sent before the confirmation page existed point here.
+domains.get("/forwarding/confirm", (c) =>
+  c.redirect(`/confirm-forwarding?token=${encodeURIComponent(c.req.query("token") ?? "")}`),
+);
 
 domains.use("*", authMiddleware);
 
-async function getDomainWithRelations(domainId: string) {
-  const [domain] = await sql`SELECT * FROM domains WHERE id = ${domainId}` as any[];
-  if (!domain) return null;
-  const [addresses, dnsRecords] = await Promise.all([
-    sql`SELECT * FROM email_addresses WHERE domain_id = ${domainId}`,
-    sql`SELECT * FROM dns_records WHERE domain_id = ${domainId}`,
-  ]);
-  return { ...domain, addresses, dns_records: dnsRecords };
+const resendLimit = rateLimit({
+  scope: "resend-forwarding",
+  windowMs: HOUR_MS,
+  max: 10,
+  key: (c) => c.get("userId"),
+});
+
+async function startForwardingVerification(addressId: string, target: string, source: string): Promise<void> {
+  const { raw, hash } = generateToken();
+  await sql.begin(async (tx) => {
+    await tx`DELETE FROM forwarding_tokens WHERE address_id = ${addressId} AND used_at IS NULL`;
+    await tx`
+      INSERT INTO forwarding_tokens (id, address_id, target_email, token_hash, expires_at)
+      VALUES (${crypto.randomUUID()}, ${addressId}, ${target}, ${hash}, ${new Date(Date.now() + 24 * HOUR_MS)})
+    `;
+  });
+  await sendForwardingConfirmationMail(target, raw, source);
 }
 
-// GET /api/domains
-domains.get("/", async (c) => {
-  const userId = c.get("userId");
-  const rows = await sql`SELECT * FROM domains WHERE user_id = ${userId}`;
-  const result = await Promise.all(
-    rows.map(async (d) => {
-      const [addresses, dnsRecords] = await Promise.all([
-        sql`SELECT * FROM email_addresses WHERE domain_id = ${d.id}`,
-        sql`SELECT * FROM dns_records WHERE domain_id = ${d.id}`,
-      ]);
-      return serializeDomain({ ...d, addresses, dns_records: dnsRecords });
-    })
-  );
-  return c.json(result);
-});
-
-// GET /api/domains/:id
-domains.get("/:id", async (c) => {
-  const userId = c.get("userId");
-  const domainId = c.req.param("id");
-  const domain = await getDomainWithRelations(domainId);
-  if (!domain || domain.user_id !== userId) {
-    return c.json({ error: "Domain not found" }, 404);
+/** Same, for flows where the address itself was saved: report the failure without failing the request. */
+async function tryForwardingVerification(addressId: string, target: string, source: string): Promise<boolean> {
+  try {
+    await startForwardingVerification(addressId, target, source);
+    return true;
+  } catch (err) {
+    console.error("[domains] forwarding confirmation not sent:", (err as Error).message);
+    return false;
   }
-  return c.json(serializeDomain(domain));
+}
+
+// ── Lookups, always scoped to the signed-in user ─────────────────────────────
+
+async function requireDomain(c: AppContext) {
+  const [domain] = await sql`SELECT * FROM domains WHERE id = ${c.req.param("id")!} AND user_id = ${c.get("userId")}`;
+  if (!domain) throw new HttpError(404, "Domain not found");
+  return domain;
+}
+
+async function requireAddress(c: AppContext) {
+  const domain = await requireDomain(c);
+  const [address] = await sql`
+    SELECT * FROM email_addresses WHERE id = ${c.req.param("addressId")!} AND domain_id = ${domain.id}
+  `;
+  if (!address) throw new HttpError(404, "Address not found");
+  return address;
+}
+
+async function loadDomains(userId: string, domainId?: string) {
+  const rows = await sql`
+    SELECT d.*,
+      COALESCE((SELECT json_agg(a ORDER BY a.is_catchall, a.address) FROM email_addresses a WHERE a.domain_id = d.id), '[]') AS addresses,
+      COALESCE((SELECT json_agg(r ORDER BY r.type DESC, r.name) FROM dns_records r WHERE r.domain_id = d.id), '[]') AS dns_records
+    FROM domains d
+    WHERE d.user_id = ${userId} ${domainId ? sql`AND d.id = ${domainId}` : sql``}
+    ORDER BY d.created_at ASC
+  `;
+  const cloudflareAvailable = !!process.env.CLOUDFLARE_API_TOKEN && (await isOperator(userId));
+  return rows.map((row) => serializeDomain(row, cloudflareAvailable));
+}
+
+// ── Domains ──────────────────────────────────────────────────────────────────
+
+domains.get("/", async (c) => c.json(await loadDomains(c.get("userId"))));
+
+domains.get("/:id", async (c) => {
+  const [domain] = await loadDomains(c.get("userId"), c.req.param("id"));
+  if (!domain) throw new HttpError(404, "Domain not found");
+  return c.json(domain);
 });
 
-// POST /api/domains
 domains.post("/", async (c) => {
   const userId = c.get("userId");
-  const body = await c.req.json();
-  const domainName = body.domain?.trim()?.toLowerCase();
+  const user = c.get("user");
+  if (!user.email_verified_at) throw new HttpError(403, "Please verify your email before adding a domain.");
 
-  if (!domainName) {
-    return c.json({ error: "Domain is required" }, 400);
-  }
+  const name = normalizeDomain((await readJson(c)).domain);
+  if (!name) throw new HttpError(400, "Enter a valid domain, e.g. yourdomain.com");
 
-  // One domain per deploy — its SES identity, MX and DNS are account-global, so
-  // it can belong to exactly one user. Check across ALL users (not just this
-  // one) before touching SES, so a second account can't claim — and then
-  // receive inbound mail for — a domain another user already added.
-  const [existing] = await sql`SELECT user_id FROM domains WHERE domain = ${domainName}`;
+  // SES identity, MX and DNS are account-global, so a domain belongs to exactly
+  // one user per instance.
+  const [existing] = await sql`SELECT user_id FROM domains WHERE domain = ${name}`;
   if (existing) {
-    return existing.user_id === userId
-      ? c.json({ error: "Domain already added" }, 409)
-      : c.json({ error: "This domain is already registered on this instance." }, 409);
+    throw new HttpError(409, existing.user_id === userId
+      ? "Domain already added"
+      : "This domain is already registered on this instance.");
   }
 
-  const domainId = crypto.randomUUID();
-
-  const verifyRes = await ses.send(new VerifyDomainIdentityCommand({ Domain: domainName }));
-  const verificationToken = verifyRes.VerificationToken!;
-
-  const dkimRes = await ses.send(new VerifyDomainDkimCommand({ Domain: domainName }));
-  const dkimTokens = dkimRes.DkimTokens || [];
-
-  await sql`
-    INSERT INTO domains (id, user_id, domain, ses_verification_token, ses_dkim_tokens)
-    VALUES (${domainId}, ${userId}, ${domainName}, ${verificationToken}, ${JSON.stringify(dkimTokens)})
-  `;
-
-  // Activation milestone — no domain name in props (that would be PII-adjacent).
-  track("domain_created", {}, userId);
-
-  await Promise.all([
-    sql`INSERT INTO dns_records (id, domain_id, type, name, value) VALUES (${crypto.randomUUID()}, ${domainId}, 'TXT', ${`_amazonses.${domainName}`}, ${verificationToken})`,
-    sql`INSERT INTO dns_records (id, domain_id, type, name, value) VALUES (${crypto.randomUUID()}, ${domainId}, 'MX', ${domainName}, ${`10 inbound-smtp.${SES_REGION}.amazonaws.com`})`,
-    sql`INSERT INTO dns_records (id, domain_id, type, name, value) VALUES (${crypto.randomUUID()}, ${domainId}, 'TXT', ${domainName}, 'v=spf1 include:amazonses.com ~all')`,
-    sql`INSERT INTO dns_records (id, domain_id, type, name, value) VALUES (${crypto.randomUUID()}, ${domainId}, 'TXT', ${`_dmarc.${domainName}`}, ${`v=DMARC1; p=quarantine; rua=mailto:dmarc@${domainName}`})`,
-    ...dkimTokens.map((token) =>
-      sql`INSERT INTO dns_records (id, domain_id, type, name, value) VALUES (${crypto.randomUUID()}, ${domainId}, 'CNAME', ${`${token}._domainkey.${domainName}`}, ${`${token}.dkim.amazonses.com`})`
-    ),
-  ]);
-
-  const smtpHost = process.env.SMTP_HOST || `email-smtp.${SES_REGION}.amazonaws.com`;
-  const smtpPort = Number(process.env.SMTP_PORT_EXTERNAL) || 587;
-  const smtpPassword = `mrl_sk_${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`;
-  const smtpPasswordStored = encrypt(smtpPassword);
-  await sql`
-    INSERT INTO smtp_credentials (id, domain_id, host, port, username, password, encryption)
-    VALUES (${crypto.randomUUID()}, ${domainId}, ${smtpHost}, ${smtpPort}, ${`postmaster@${domainName}`}, ${smtpPasswordStored}, 'STARTTLS')
-  `;
-
-  const result = await getDomainWithRelations(domainId);
-  return c.json(serializeDomain(result), 201);
-});
-
-// POST /api/domains/:id/verify
-domains.post("/:id/verify", async (c) => {
-  const userId = c.get("userId");
-  const domainId = c.req.param("id");
-
-  const [domain] = await sql`SELECT * FROM domains WHERE id = ${domainId} AND user_id = ${userId}`;
-  if (!domain) {
-    return c.json({ error: "Domain not found" }, 404);
-  }
-
-  const records = await sql`SELECT * FROM dns_records WHERE domain_id = ${domainId}`;
-  const dnsResults = await verifyDomainDns(domain.domain, records as any[]);
-
-  await Promise.all(
-    dnsResults.map((result) =>
-      sql`UPDATE dns_records SET verified = ${result.verified} WHERE id = ${result.id}`
-    )
-  );
-
-  const sesStatus = await ses.send(
-    new GetIdentityVerificationAttributesCommand({ Identities: [domain.domain] })
-  );
-  const attrs = sesStatus.VerificationAttributes?.[domain.domain];
-  const sesVerified = attrs?.VerificationStatus === "Success";
-
-  const allDnsVerified = dnsResults.every((r) => r.verified);
-  if (allDnsVerified && sesVerified) {
-    await sql`UPDATE domains SET status = 'active' WHERE id = ${domainId}`;
-  }
-
-  const result = await getDomainWithRelations(domainId);
-  return c.json(serializeDomain(result));
-});
-
-// DELETE /api/domains/:id
-domains.delete("/:id", async (c) => {
-  const userId = c.get("userId");
-  const domainId = c.req.param("id");
-
-  const [domain] = await sql`SELECT * FROM domains WHERE id = ${domainId} AND user_id = ${userId}`;
-  if (!domain) {
-    return c.json({ error: "Domain not found" }, 404);
-  }
-
+  let domainId: string;
   try {
-    await ses.send(new DeleteIdentityCommand({ Identity: domain.domain }));
-  } catch {
-    // SES cleanup is best-effort
+    domainId = await createDomain(userId, name);
+  } catch (err) {
+    console.error(`[domains] adding ${name} failed:`, err);
+    throw new HttpError(502, "Couldn't register the domain with AWS SES. Check the AWS credentials and server log.");
   }
+  track("domain_created", {}, userId); // no domain name: PII-adjacent
+  const [domain] = await loadDomains(userId, domainId);
+  return c.json(domain, 201);
+});
 
-  await sql`DELETE FROM emails WHERE domain_id = ${domainId}`;
-  await sql`DELETE FROM domains WHERE id = ${domainId}`;
+domains.post("/:id/verify", async (c) => {
+  const domain = await requireDomain(c);
+  await checkDomain(domain as any);
+  const [updated] = await loadDomains(c.get("userId"), domain.id);
+  return c.json(updated);
+});
 
+domains.delete("/:id", async (c) => {
+  const domain = await requireDomain(c);
+  const removed = await sql.begin(async (tx) => {
+    const rows = await tx<StoredEmailRef[]>`
+      DELETE FROM emails WHERE domain_id = ${domain.id} RETURNING id, user_id, s3_key, attachments_meta
+    `;
+    await tx`DELETE FROM domains WHERE id = ${domain.id}`;
+    return [...rows];
+  });
+  await releaseIdentity(domain as any);
+  // Thousands of objects can take a while; the user doesn't need to wait.
+  void deleteStoredObjects(removed).catch((err) => console.error("[domains] S3 cleanup failed:", err));
   return c.json({ message: "Domain deleted" });
 });
 
-// POST /api/domains/:id/addresses
-domains.post("/:id/addresses", async (c) => {
-  const userId = c.get("userId");
-  const domainId = c.req.param("id");
-
-  const [domain] = await sql`SELECT * FROM domains WHERE id = ${domainId} AND user_id = ${userId}`;
-  if (!domain) {
-    return c.json({ error: "Domain not found" }, 404);
+// Uses the operator's own Cloudflare token, so only the operator may trigger it.
+// Anyone else could add the operator's domain and have this publish the records
+// that hand it over.
+domains.post("/:id/cloudflare/setup", async (c) => {
+  const token = process.env.CLOUDFLARE_API_TOKEN;
+  if (!token) throw new HttpError(503, "Cloudflare integration is not configured on this server");
+  if (!(await isOperator(c.get("userId")))) {
+    throw new HttpError(403, "Only the instance operator can use the server's Cloudflare token.");
   }
-
-  const body = await c.req.json();
-  const { prefix, forwardingTo, isCatchall, displayName } = body;
-
-  if (!prefix && !isCatchall) {
-    return c.json({ error: "Prefix is required" }, 400);
-  }
-
-  // Validate forwarding target shape before storing — prevents obviously
-  // malformed values from ever reaching SES, and matches the public
-  // confirmation flow's expectations.
-  const normalizedForward = forwardingTo ? String(forwardingTo).toLowerCase().trim() : null;
-  if (normalizedForward && (!EMAIL_RE.test(normalizedForward) || normalizedForward.length > 254)) {
-    return c.json({ error: "Invalid forwarding email" }, 400);
-  }
-
-  const address = isCatchall ? `*@${domain.domain}` : `${prefix}@${domain.domain}`;
-  const id = crypto.randomUUID();
-  const cleanDisplayName = sanitizeDisplayName(displayName);
-
-  await sql`
-    INSERT INTO email_addresses (id, domain_id, address, forwarding_to, is_catchall, display_name)
-    VALUES (${id}, ${domainId}, ${address}, ${normalizedForward}, ${!!isCatchall}, ${cleanDisplayName})
-  `;
-
-  if (normalizedForward) {
-    await startForwardingVerification(id, normalizedForward, address);
-  }
-
-  const [created] = await sql`SELECT * FROM email_addresses WHERE id = ${id}`;
-  return c.json(serializeAddress(created), 201);
+  const domain = await requireDomain(c);
+  return c.json(await createCloudflareDnsRecords(token, domain.domain, domain.id));
 });
 
-// DELETE /api/domains/:id/addresses/:addressId
+// ── Addresses ────────────────────────────────────────────────────────────────
+
+function parseForwardingTarget(value: unknown, ownAddress: string): string | null {
+  if (value === undefined || value === null || value === "") return null;
+  const target = normalizeEmail(value);
+  if (!target) throw new HttpError(400, "Invalid forwarding email");
+  if (target === ownAddress) throw new HttpError(400, "An address can't forward to itself");
+  return target;
+}
+
+domains.post("/:id/addresses", async (c) => {
+  const domain = await requireDomain(c);
+  const body = await readJson(c);
+  const isCatchall = body.isCatchall === true;
+  const local = isCatchall ? "*" : normalizeLocalPart(body.prefix);
+  if (!local) throw new HttpError(400, "Use letters, numbers, dots, hyphens, underscores or plus signs");
+
+  const address = `${local}@${domain.domain}`;
+  const forwardingTo = parseForwardingTarget(body.forwardingTo, address);
+  const [taken] = await sql`SELECT 1 FROM email_addresses WHERE LOWER(address) = ${address}`;
+  if (taken) throw new HttpError(409, isCatchall ? "Catch-all is already enabled" : `${address} already exists`);
+
+  const [created] = await sql`
+    INSERT INTO email_addresses (id, domain_id, address, forwarding_to, is_catchall, display_name)
+    VALUES (${crypto.randomUUID()}, ${domain.id}, ${address}, ${forwardingTo}, ${isCatchall}, ${sanitizeDisplayName(body.displayName)})
+    RETURNING *
+  `;
+  const confirmationSent = forwardingTo ? await tryForwardingVerification(created!.id, forwardingTo, address) : null;
+  return c.json({ ...serializeAddress(created), confirmationSent }, 201);
+});
+
+domains.put("/:id/addresses/:addressId", async (c) => {
+  const address = await requireAddress(c);
+  const body = await readJson(c);
+
+  const displayName = "displayName" in body ? sanitizeDisplayName(body.displayName) : address.display_name;
+  const isActive = typeof body.isActive === "boolean" ? body.isActive : address.is_active;
+  const forwardingTo = "forwardingTo" in body
+    ? parseForwardingTarget(body.forwardingTo, address.address)
+    : address.forwarding_to;
+  // A new destination has to opt in itself.
+  const targetChanged = forwardingTo !== address.forwarding_to;
+
+  const [updated] = await sql`
+    UPDATE email_addresses SET
+      display_name = ${displayName}, is_active = ${isActive}, forwarding_to = ${forwardingTo},
+      forwarding_verified_at = ${targetChanged ? null : address.forwarding_verified_at}
+    WHERE id = ${address.id} RETURNING *
+  `;
+  const confirmationSent = targetChanged && forwardingTo
+    ? await tryForwardingVerification(address.id, forwardingTo, address.address)
+    : null;
+  return c.json({ ...serializeAddress(updated), confirmationSent });
+});
+
+domains.post("/:id/addresses/:addressId/resend-confirmation", resendLimit, async (c) => {
+  const address = await requireAddress(c);
+  if (!address.forwarding_to || address.forwarding_verified_at) {
+    throw new HttpError(400, "This address has no forwarding waiting for confirmation");
+  }
+  if (!(await tryForwardingVerification(address.id, address.forwarding_to, address.address))) {
+    throw new HttpError(502, "Couldn't send the confirmation email. Check that FROM_EMAIL is verified in SES.");
+  }
+  return c.json({ message: "Confirmation email sent" });
+});
+
 domains.delete("/:id/addresses/:addressId", async (c) => {
-  const userId = c.get("userId");
-  const domainId = c.req.param("id");
-  const addressId = c.req.param("addressId");
-
-  const [domain] = await sql`SELECT * FROM domains WHERE id = ${domainId} AND user_id = ${userId}`;
-  if (!domain) {
-    return c.json({ error: "Domain not found" }, 404);
-  }
-
-  const [address] = await sql`SELECT * FROM email_addresses WHERE id = ${addressId} AND domain_id = ${domainId}`;
-  if (!address) {
-    return c.json({ error: "Address not found" }, 404);
-  }
-
-  await sql`DELETE FROM email_addresses WHERE id = ${addressId}`;
-
+  const address = await requireAddress(c);
+  await sql`DELETE FROM email_addresses WHERE id = ${address.id}`;
   return c.json({ message: "Address deleted" });
+});
+
+// ── SMTP relay credentials (only with an operator-run relay, see config.ts) ──
+
+function requireRelay(): void {
+  if (!smtpRelay()) throw new HttpError(404, "SMTP access is not available on this server");
+}
+
+domains.get("/:id/smtp", async (c) => {
+  requireRelay();
+  const domain = await requireDomain(c);
+  const [credentials] = await sql`SELECT * FROM smtp_credentials WHERE domain_id = ${domain.id}`;
+  return c.json(serializeSmtp(domain.domain, !!credentials));
+});
+
+// The only response that ever contains the password.
+domains.post("/:id/smtp/regenerate", async (c) => {
+  requireRelay();
+  const domain = await requireDomain(c);
+  const password = await rotateSmtpCredentials(domain.id, domain.domain);
+  return c.json({ ...serializeSmtp(domain.domain, true), password });
 });
 
 export default domains;

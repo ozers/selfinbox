@@ -1,63 +1,52 @@
 import dns from "node:dns/promises";
 
-const resolver = new dns.Resolver();
+const resolver = new dns.Resolver({ timeout: 4000, tries: 2 });
 resolver.setServers(["8.8.8.8", "1.1.1.1"]);
 
-interface DnsCheckResult {
+export interface ExpectedRecord {
+  id: string;
   type: string;
   name: string;
-  verified: boolean;
+  value: string;
 }
 
-async function checkMxRecord(domain: string, expected: string): Promise<boolean> {
-  try {
-    const records = await resolver.resolveMx(domain);
-    return records.some((r) => r.exchange.toLowerCase().includes(expected.toLowerCase()));
-  } catch {
-    return false;
+const sameHost = (a: string, b: string) =>
+  a.replace(/\.$/, "").toLowerCase() === b.replace(/\.$/, "").toLowerCase();
+
+/**
+ * SPF and DMARC are matched by meaning, not text. A domain may only have one of
+ * each, so someone who already sends through another provider merges ours into
+ * theirs — an exact match would leave that domain pending forever.
+ */
+export function txtMatches(expected: string, published: string[]): boolean {
+  if (/^v=spf1\b/i.test(expected)) {
+    return published.some((txt) => /^v=spf1\b/i.test(txt) && /\binclude:amazonses\.com(\s|$)/i.test(txt));
   }
-}
-
-async function checkTxtRecord(domain: string, expected: string): Promise<boolean> {
-  try {
-    const records = await resolver.resolveTxt(domain);
-    const flat = records.map((r) => r.join(""));
-    return flat.some((r) => r.includes(expected));
-  } catch {
-    return false;
+  if (/^v=DMARC1\b/i.test(expected)) {
+    return published.some((txt) => /^v=DMARC1\s*;/i.test(txt));
   }
+  return published.includes(expected);
 }
 
-async function checkCnameRecord(name: string, expected: string): Promise<boolean> {
+async function isPublished(record: ExpectedRecord): Promise<boolean> {
   try {
-    const records = await resolver.resolveCname(name);
-    return records.some((r) => r.toLowerCase().includes(expected.toLowerCase()));
-  } catch {
-    return false;
-  }
-}
-
-export async function verifyDomainDns(
-  domain: string,
-  records: { id: string; type: string; name: string; value: string }[]
-): Promise<{ id: string; verified: boolean }[]> {
-  const results: { id: string; verified: boolean }[] = [];
-
-  for (const rec of records) {
-    let verified = false;
-
-    if (rec.type === "MX") {
-      const exchange = rec.value.replace(/^\d+\s+/, "");
-      verified = await checkMxRecord(rec.name, exchange);
-    } else if (rec.type === "TXT") {
-      const searchValue = rec.value.length > 40 ? rec.value.slice(0, 40) : rec.value;
-      verified = await checkTxtRecord(rec.name, searchValue);
-    } else if (rec.type === "CNAME") {
-      verified = await checkCnameRecord(rec.name, rec.value);
+    switch (record.type) {
+      case "MX": {
+        const host = record.value.replace(/^\d+\s+/, "");
+        return (await resolver.resolveMx(record.name)).some((mx) => sameHost(mx.exchange, host));
+      }
+      case "TXT":
+        return txtMatches(record.value, (await resolver.resolveTxt(record.name)).map((chunks) => chunks.join("")));
+      case "CNAME":
+        return (await resolver.resolveCname(record.name)).some((target) => sameHost(target, record.value));
+      default:
+        return false;
     }
-
-    results.push({ id: rec.id, verified });
+  } catch {
+    return false; // NXDOMAIN, no data, or a resolver timeout: not verified yet
   }
+}
 
-  return results;
+export function verifyDomainDns(records: ExpectedRecord[]): Promise<{ id: string; verified: boolean }[]> {
+  return Promise.all(records.map(async (record) => ({ id: record.id, verified: await isPublished(record) })));
 }

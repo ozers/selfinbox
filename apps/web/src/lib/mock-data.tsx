@@ -1,22 +1,10 @@
-import { createContext, useContext, useMemo } from "react"
-import type { Domain, Email, Usage, User } from "./types"
+import { createContext, useContext, useMemo, useState } from "react"
+import type { Domain, Email, EmailFilters, EmailSummary, Usage, User } from "./types"
 
 // Frontend-only mock data for the public /demo route. Lets visitors see the
-// dashboard / inbox shell without needing to sign up or run the API. The
+// inbox without needing to sign up or run the API. The
 // existing hooks (useAuth, useDomains, useEmails, useUsage) check this
 // context first and return mocks when enabled, otherwise hit the API.
-
-const MockContext = createContext<{ enabled: boolean }>({ enabled: false })
-
-export function MockDataProvider({ children }: { children: React.ReactNode }) {
-  return (
-    <MockContext.Provider value={{ enabled: true }}>
-      {children}
-    </MockContext.Provider>
-  )
-}
-
-export const useMockEnabled = () => useContext(MockContext).enabled
 
 // ── Static demo dataset (matches seed-demo.mjs so /demo mirrors the real app) ──
 
@@ -49,6 +37,9 @@ const MOCK_DOMAIN: Domain = {
   domain: DOMAIN,
   status: "active",
   createdAt: hoursAgo(24 * 21),
+  deliveryTracking: true,
+  smtpAvailable: false,
+  cloudflareAvailable: false,
   addresses: ADDRESSES.map((a) => ({
     id: a.id,
     address: `${a.local}@${DOMAIN}`,
@@ -94,85 +85,187 @@ const OUTBOUND: Array<{ fromLocal: string; to: string; subject: string; ageHours
   { fromLocal: "press",   to: "editor@launchweek.io", subject: "Selfinbox launch — press kit attached",          ageHours: 100 },
 ]
 
-function bodyFor(subject: string) {
-  return `Hi,\n\nQuick note about "${subject}".\n\nLet me know if you have any questions.\n\nThanks,\nOzer`
+const BODIES: Record<string, string> = {
+  "Hey Ozer — quick question about Selfinbox":
+    "Hi Ozer,\n\nWe run four small brands, each on its own domain, and we're paying per seat for mailboxes that get ten messages a week. Can one Selfinbox server handle all four domains, with a different person answering each?\n\nAlso, what happens to a message if our server is down when it arrives?\n\nThanks,\nSarah",
+  "Re: Hey Ozer — quick question about Selfinbox":
+    "Hi Sarah,\n\nYes. One server takes as many domains as you like, and each person can have their own account.\n\nIf the server is down, nothing is lost: Amazon SES stores the message in your S3 bucket first and keeps retrying the notification until the server answers.\n\nOzer",
+  "Re: integration timeline":
+    "Works for me. Let's freeze the webhook format this week and test against the staging domain on Monday.\n\nCan you send me the final list of addresses before then?\n\nAlex",
+  "Cannot reset my password — help?":
+    "Hello,\n\nI asked for a reset link twice and nothing arrived. I checked spam too. Could you look into it?\n\nThanks",
+  "Your receipt from Stripe — $19.00": "Receipt for your payment\n\nAmount paid: $19.00\nPayment method: card on file\n\nThis is a sample email.",
 }
 
-const MOCK_EMAILS: Email[] = [
-  ...INBOUND.map((e, i): Email => ({
+function bodyFor(subject: string) {
+  return BODIES[subject] ?? `Hi,\n\nQuick note about "${subject}".\n\nLet me know if you have any questions.`
+}
+
+type MockEmail = Email & EmailSummary
+
+const COMMON = {
+  cc: [],
+  bodyHtml: "",
+  replyTo: null,
+  attachments: [],
+  attachmentCount: 0,
+  hasQuarantined: false,
+  deliveredTo: null,
+  forwardStatus: null,
+  forwardDetail: null,
+  messageId: null,
+}
+
+// "Sarah Chen <sarah@northwind.co>" → name and address, as the API returns them.
+function splitSender(sender: string) {
+  const match = /^(.*) <(.+)>$/.exec(sender)
+  return match ? { fromName: match[1], from: match[2] } : { fromName: null, from: sender }
+}
+
+const PASSED = { spam: "PASS", virus: "PASS", spf: "PASS", dkim: "PASS", dmarc: "PASS" }
+
+const MOCK_EMAILS: MockEmail[] = ([
+  ...INBOUND.map((e, i): MockEmail => ({
+    ...COMMON,
+    ...splitSender(e.from),
     id: `in-${i}`,
     direction: "inbound",
-    from: e.from,
     to: [`${e.to}@${DOMAIN}`],
-    cc: [],
     subject: e.subject,
     bodyText: bodyFor(e.subject),
-    bodyHtml: "",
+    snippet: bodyFor(e.subject),
     isRead: e.isRead,
+    isSpam: false,
     createdAt: hoursAgo(e.ageHours),
     address: `${e.to}@${DOMAIN}`,
-    attachments: [],
-    hasQuarantined: false,
+    deliveryStatus: null,
+    deliveryDetail: null,
+    deliveryUpdatedAt: null,
+    authResults: PASSED,
   })),
-  ...OUTBOUND.map((e, i): Email => ({
-    id: `out-${i}`,
-    direction: "outbound",
-    from: `${e.fromLocal}@${DOMAIN}`,
-    to: [e.to],
-    cc: [],
-    subject: e.subject,
-    bodyText: bodyFor(e.subject),
-    bodyHtml: "",
-    isRead: true,
-    createdAt: hoursAgo(e.ageHours),
-    address: `${e.fromLocal}@${DOMAIN}`,
-    attachments: [],
-    hasQuarantined: false,
-  })),
-].sort((a, b) => +new Date(b.createdAt) - +new Date(a.createdAt))
+  {
+    ...COMMON,
+    id: "spam-0",
+    direction: "inbound",
+    from: "winner@lucky-prizes.biz",
+    fromName: "Prize Department",
+    to: [`hi@${DOMAIN}`],
+    subject: "You have been selected!!!",
+    bodyText: "Claim your prize today by replying with your details.",
+    snippet: "Claim your prize today by replying with your details.",
+    isRead: false,
+    isSpam: true,
+    createdAt: hoursAgo(20),
+    address: `hi@${DOMAIN}`,
+    deliveryStatus: null,
+    deliveryDetail: null,
+    deliveryUpdatedAt: null,
+    authResults: { spam: "FAIL", virus: "PASS", spf: "FAIL", dkim: "GRAY", dmarc: "FAIL" },
+  },
+  ...OUTBOUND.map((e, i): MockEmail => {
+    const bounced = e.to === "editor@launchweek.io"
+    return {
+      ...COMMON,
+      id: `out-${i}`,
+      direction: "outbound",
+      from: `${e.fromLocal}@${DOMAIN}`,
+      fromName: null,
+      to: [e.to],
+      subject: e.subject,
+      bodyText: bodyFor(e.subject),
+      snippet: bodyFor(e.subject),
+      isRead: true,
+      isSpam: false,
+      createdAt: hoursAgo(e.ageHours),
+      address: `${e.fromLocal}@${DOMAIN}`,
+      deliveryStatus: bounced ? "bounced" : "delivered",
+      deliveryDetail: bounced ? `${e.to}: smtp; 550 5.1.1 No such user` : null,
+      deliveryUpdatedAt: hoursAgo(e.ageHours),
+      authResults: null,
+    }
+  }),
+] satisfies MockEmail[]).sort((a, b) => +new Date(b.createdAt) - +new Date(a.createdAt))
 
-const MOCK_USAGE: Usage = {
-  emailsSent: OUTBOUND.length,
-  emailsReceived: INBOUND.length,
-  domains: 1,
-  addresses: ADDRESSES.length,
+function countByDay(items: Array<{ ageHours: number }>): number[] {
+  const days = new Array<number>(30).fill(0)
+  for (const { ageHours } of items) days[29 - Math.floor(ageHours / 24)]++
+  return days
 }
 
-// Mirrors the filtering useEmails does server-side, applied locally on the
-// static dataset so /demo/inbox respects the user's filter clicks.
-export function filterMockEmails(params?: {
-  domain?: string; address?: string; status?: string; direction?: string; search?: string
-}): Email[] {
-  let out = MOCK_EMAILS
-  if (params?.domain && params.domain !== "all") {
-    out = out.filter((e) => e.address.endsWith(`@${params.domain}`))
+function mockUsage(emails: MockEmail[]): Usage {
+  return {
+    sentByDay: countByDay(OUTBOUND),
+    receivedByDay: countByDay(INBOUND),
+    emailsSent: OUTBOUND.length,
+    emailsReceived: INBOUND.length,
+    domains: 1,
+    addresses: ADDRESSES.length,
+    unread: emails.filter((e) => !e.isRead && !e.isSpam && e.direction === "inbound").length,
+    spam: emails.filter((e) => e.isSpam).length,
+    undelivered: emails.filter((e) => UNDELIVERED.includes(e.deliveryStatus ?? "")).length,
   }
-  if (params?.address) {
-    out = out.filter((e) => e.address === params.address)
-  }
-  if (params?.status === "unread") out = out.filter((e) => !e.isRead)
-  if (params?.status === "read")   out = out.filter((e) =>  e.isRead)
-  if (params?.direction && params.direction !== "all") {
-    out = out.filter((e) => e.direction === params.direction)
-  }
-  if (params?.search) {
-    const q = params.search.toLowerCase()
-    out = out.filter((e) =>
-      e.subject.toLowerCase().includes(q) ||
-      e.from.toLowerCase().includes(q) ||
-      e.to.some((t) => t.toLowerCase().includes(q))
-    )
-  }
-  return out
 }
+
+const UNDELIVERED = ["bounced", "soft_bounced", "complained"]
+
+function matchesFolder(email: Email, folder: string | undefined): boolean {
+  if (folder === "spam") return email.isSpam
+  if (email.isSpam) return false
+  return folder === "inbound" || folder === "outbound" ? email.direction === folder : true
+}
+
+function matchesStatus(email: Email, status: string | undefined): boolean {
+  switch (status) {
+    case "unread": return !email.isRead
+    case "read": return email.isRead
+    case "failed": return UNDELIVERED.includes(email.deliveryStatus ?? "")
+    default: return true
+  }
+}
+
+// Mirrors the filtering GET /emails does, so /demo/inbox reacts to filter clicks.
+function filterMockEmails(emails: MockEmail[], { domain, address, folder, status, search }: EmailFilters): EmailSummary[] {
+  const term = search?.toLowerCase()
+  return emails.filter((e) =>
+    (!domain || e.address.endsWith(`@${domain}`)) &&
+    (!address || e.address === address) &&
+    matchesFolder(e, folder) &&
+    matchesStatus(e, status) &&
+    (!term || [e.subject, e.from, e.fromName ?? "", ...e.to].some((text) => text.toLowerCase().includes(term))),
+  )
+}
+
+const MockContext = createContext<{ emails: MockEmail[]; setEmails: React.Dispatch<React.SetStateAction<MockEmail[]>> } | null>(null)
+
+export function MockDataProvider({ children }: { children: React.ReactNode }) {
+  const [emails, setEmails] = useState(MOCK_EMAILS)
+  const value = useMemo(() => ({ emails, setEmails }), [emails])
+  return <MockContext.Provider value={value}>{children}</MockContext.Provider>
+}
+
+export const useMockEnabled = () => useContext(MockContext) !== null
 
 export function useMockData() {
-  return useMemo(() => ({
-    user: MOCK_USER,
-    domains: MOCK_DOMAINS,
-    domain: (id?: string) => id === DOMAIN_ID ? MOCK_DOMAIN : undefined,
-    emails: filterMockEmails,
-    email: (id?: string) => MOCK_EMAILS.find((e) => e.id === id),
-    usage: MOCK_USAGE,
-  }), [])
+  const context = useContext(MockContext)
+  return useMemo(() => {
+    const emails = context?.emails ?? []
+    return {
+      user: MOCK_USER,
+      domains: MOCK_DOMAINS,
+      domain: (id?: string) => (id === DOMAIN_ID ? MOCK_DOMAIN : null),
+      emails: (filters: EmailFilters) => filterMockEmails(emails, filters),
+      email: (id?: string): Email | null => emails.find((e) => e.id === id) ?? null,
+      usage: mockUsage(emails),
+      actions: {
+        send: async () => {
+          throw new Error("The demo doesn't send mail.")
+        },
+        update: async (ids: string[], { isRead, isSpam }: { isRead?: boolean; isSpam?: boolean }) =>
+          context?.setEmails((prev) =>
+            prev.map((e) => (ids.includes(e.id) ? { ...e, isRead: isRead ?? e.isRead, isSpam: e.direction === "inbound" ? (isSpam ?? e.isSpam) : false } : e)),
+          ),
+        remove: async (ids: string[]) => context?.setEmails((prev) => prev.filter((e) => !ids.includes(e.id))),
+      },
+    }
+  }, [context])
 }

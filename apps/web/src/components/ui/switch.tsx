@@ -3,29 +3,24 @@ import { cn } from "@/lib/utils"
 interface SwitchProps {
   checked: boolean
   onChange: (checked: boolean) => void
-  className?: string
-  "aria-label"?: string
+  disabled?: boolean
+  "aria-label": string
 }
 
-export function Switch({ checked, onChange, className, ...rest }: SwitchProps) {
+export function Switch({ checked, onChange, ...rest }: SwitchProps) {
   return (
     <button
+      type="button"
       role="switch"
       aria-checked={checked}
       onClick={() => onChange(!checked)}
       className={cn(
-        "relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full transition-colors",
-        checked ? "bg-primary" : "bg-secondary",
-        className
+        "inline-flex h-6 w-11 flex-shrink-0 items-center rounded-full border-2 px-0.5 transition-colors disabled:opacity-50",
+        checked ? "border-signal-foreground bg-signal dark:border-signal" : "border-muted-foreground",
       )}
       {...rest}
     >
-      <span
-        className={cn(
-          "inline-block h-5 w-5 translate-y-0.5 transform rounded-full shadow transition-all",
-          checked ? "translate-x-[22px] bg-white" : "translate-x-0.5 bg-muted-foreground/30"
-        )}
-      />
+      <span className={cn("h-4 w-4 rounded-full transition-transform", checked ? "translate-x-5 bg-signal-foreground" : "bg-muted-foreground")} />
     </button>
   )
 }

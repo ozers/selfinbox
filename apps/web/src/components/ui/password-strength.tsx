@@ -10,7 +10,7 @@ function getStrength(password: string): { score: number; label: string; color: s
 
   if (score <= 1) return { score: 1, label: "Weak", color: "bg-status-error" }
   if (score <= 2) return { score: 2, label: "Fair", color: "bg-status-pending" }
-  if (score <= 3) return { score: 3, label: "Good", color: "bg-primary" }
+  if (score <= 3) return { score: 3, label: "Good", color: "bg-foreground" }
   return { score: 4, label: "Strong", color: "bg-status-active" }
 }
 

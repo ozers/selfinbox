@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 /**
  * Seed realistic-looking demo data so the dashboard + inbox + sidebar have
- * something to render. Paired with the in-app "Demo mode" toggle, which
- * masks the underlying values with deterministic fakes for screenshots.
+ * something to render, e.g. for screenshots.
  *
  * Usage (from repo root):
  *   node apps/api/scripts/seed-demo.mjs                      # uses first user
@@ -64,9 +63,6 @@ function detectSsl(url) {
   return { rejectUnauthorized: false };
 }
 
-// Realistic-looking source data. Demo mode in the UI substitutes these
-// with deterministic fakes at render time — but we still keep the seed
-// values plausible so screenshots taken with demo mode OFF look natural too.
 const ADDRESSES = [
   { local: "hi",      displayName: "Ozer Subasi", catchall: false },
   { local: "hello",   displayName: "Hello",       catchall: false },
@@ -141,7 +137,7 @@ async function main() {
       await sql`DELETE FROM domains WHERE id = ${existing.id}`;
     }
 
-    // Insert demo domain (cascades to dns_records / email_addresses / smtp_credentials)
+    // Insert demo domain (cascades to dns_records / email_addresses)
     const domainId = randomUUID();
     await sql`
       INSERT INTO domains (id, user_id, domain, status, ses_verification_token, ses_dkim_tokens, created_at)
@@ -184,13 +180,6 @@ async function main() {
       addressRows.push({ id, address: addr });
     }
 
-    // SMTP creds for the domain
-    await sql`
-      INSERT INTO smtp_credentials (id, domain_id, host, port, username, password, encryption)
-      VALUES (${randomUUID()}, ${domainId}, ${"email-smtp.eu-west-1.amazonaws.com"}, 587,
-              ${"AKIA" + randomUUID().slice(0, 16).toUpperCase()}, ${randomUUID()}, 'STARTTLS')
-    `;
-
     // Emails — spread across the last 14 days; mix of inbound + outbound;
     // about a third of inbound is unread.
     const now = Date.now();
@@ -203,16 +192,17 @@ async function main() {
       const ageHours = Math.floor((i * 18) + Math.random() * 6);
       const createdAt = new Date(now - ageHours * 60 * 60 * 1000);
       const isRead = i % 3 !== 0;
+      const [, fromName = null, fromAddress = s.from] = /^(.*) <(.+)>$/.exec(s.from) ?? [];
       if (!isRead) unreadCount++;
       totalEmails++;
 
       await sql`
         INSERT INTO emails (
-          id, user_id, domain_id, address, direction, from_addr, to_addrs, cc_addrs,
+          id, user_id, domain_id, address, direction, from_name, from_addr, to_addrs, cc_addrs,
           subject, body_text, body_html, is_read, ses_message_id, s3_key, created_at
         ) VALUES (
           ${randomUUID()}, ${user.id}, ${domainId}, ${target.address}, 'inbound',
-          ${s.from}, ${JSON.stringify([target.address])}, '[]',
+          ${fromName}, ${fromAddress}, ${JSON.stringify([target.address])}, '[]',
           ${s.subject}, ${randomBody(s.subject)}, ${""}, ${isRead},
           ${"<demo-" + randomUUID().slice(0, 8) + "@" + DEMO_DOMAIN + ">"},
           ${"incoming/demo-" + i + ".eml"}, ${createdAt.toISOString()}
@@ -227,6 +217,7 @@ async function main() {
     for (let i = 0; i < OUTBOUND_RECIPIENTS.length; i++) {
       const r = OUTBOUND_RECIPIENTS[i];
       const sender = addressByLocal[r.fromLocal] ?? addressRows[0];
+      const bounced = i === OUTBOUND_RECIPIENTS.length - 1;
       const ageHours = Math.floor((i * 24) + 2);
       const createdAt = new Date(now - ageHours * 60 * 60 * 1000);
       totalEmails++;
@@ -234,13 +225,14 @@ async function main() {
       await sql`
         INSERT INTO emails (
           id, user_id, domain_id, address, direction, from_addr, to_addrs, cc_addrs,
-          subject, body_text, body_html, is_read, ses_message_id, s3_key, created_at
+          subject, body_text, body_html, is_read, ses_message_id, s3_key, created_at, delivery_status, delivery_detail
         ) VALUES (
           ${randomUUID()}, ${user.id}, ${domainId}, ${sender.address}, 'outbound',
           ${sender.address}, ${JSON.stringify([r.to])}, '[]',
           ${r.subject}, ${randomBody(r.subject)}, ${""}, true,
           ${"<demo-out-" + randomUUID().slice(0, 8) + "@" + DEMO_DOMAIN + ">"},
-          ${null}, ${createdAt.toISOString()}
+          ${null}, ${createdAt.toISOString()},
+          ${bounced ? "bounced" : "delivered"}, ${bounced ? `${r.to}: smtp; 550 5.1.1 No such user` : null}
         )
       `;
     }
@@ -249,7 +241,7 @@ async function main() {
     console.log(`  Domain:    ${DEMO_DOMAIN} (active)`);
     console.log(`  Addresses: ${addressRows.length}`);
     console.log(`  Emails:    ${totalEmails} (${unreadCount} unread)`);
-    console.log(`\nOpen the dashboard and toggle "Demo mode" in the sidebar.`);
+    console.log(`\nOpen the dashboard and sign in to see it.`);
   } finally {
     await sql.end();
   }

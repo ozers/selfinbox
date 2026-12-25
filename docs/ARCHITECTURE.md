@@ -17,7 +17,7 @@ How Selfinbox turns AWS SES into a real inbox. Selfinbox is a single Node (Hono)
                           │   /api/webhooks/ses/{inbound,bounce}  │
                           │   AWS SDK: SES send · S3 get/put      │
                           └───────────────────────────────────────┘
-                                       │ SES SendEmail / SMTP
+                                       │ SES SendRawEmail   
    outbound mail ◀────────────────────┘  (DKIM-signed by SES)
 ```
 
@@ -32,41 +32,41 @@ The interesting half. A message to `you@yourdomain.com` becomes a row in `emails
 ```
 1. Sender ──▶ MX(yourdomain.com) = inbound-smtp.<region>.amazonaws.com   → SES receives
 2. SES receipt rule set "selfinbox-default", rule "selfinbox-inbound":
-      • S3Action  → writes raw MIME to s3://selfinbox-inbound-<acct>/incoming/<messageId>
-      • SNSAction → publishes a notification to topic "selfinbox-ses-inbound"
+      • S3Action → writes raw MIME to s3://selfinbox-inbound-<acct>/incoming/<messageId>,
+        then notifies topic "selfinbox-ses-inbound". (Not a separate SNSAction: that
+        embeds the message, and SES bounces anything over 150 KB.)
 3. SNS ──HTTPS POST──▶ https://your-app/api/webhooks/ses/inbound
 4. The webhook verifies, fetches from S3, parses, stores.
 ```
 
-Step 4 in detail ([webhooks.ts](../apps/api/src/routes/webhooks.ts)):
+Step 4 in detail ([webhooks.ts](../apps/api/src/routes/webhooks.ts), [inbound.ts](../apps/api/src/services/inbound.ts)):
 
 1. **Verify the SNS signature** ([sns-verify.ts](../apps/api/src/lib/sns-verify.ts)) — the request is rejected unless it carries a valid AWS signature. See [Security](#security-model).
-2. **Check the TopicArn allowlist** — optional pin so only *your* inbound topic can drive the endpoint, even within your own account.
+2. **Check the topic** ([sns-topic.ts](../apps/api/src/lib/sns-topic.ts)) — a valid signature only proves *some* AWS account sent it. The topic must be in `SNS_ALLOWED_TOPIC_ARNS` or, when that is empty, belong to your own account.
 3. **Subscription confirmation** — on first subscribe, SNS sends a `SubscriptionConfirmation`; the app auto-confirms it by GETting the `SubscribeURL`, but only after checking the URL host is a real `sns.<region>.amazonaws.com` (SSRF guard).
 4. **Fetch the raw email from S3** — the bucket is **hard-pinned** to `S3_INBOUND_BUCKET`; a bucket name in the SNS payload is never honored. The object key is validated against traversal / leading-slash / unexpected chars.
 5. **Parse MIME** ([email-parser.ts](../apps/api/src/lib/email-parser.ts) → mailparser) into from / to / cc / subject / text / html / attachments.
 6. **Ingest attachments** ([attachments.ts](../apps/api/src/lib/attachments.ts)) — size/count caps, magic-byte sniffing, quarantine of active content / blocklisted extensions / MIME mismatches / ClamAV hits, then upload to S3 under `attachments/{userId}/{emailId}/{idx}` (the filename never touches the key).
-7. **Route to a recipient** — match the recipient address, else the domain's catch-all; skip if the domain isn't `active`.
+7. **Route to a recipient** — match the recipient address, else the domain's catch-all; skip if the domain isn't `active`. File it under Spam when SES reports spam or a virus, or DMARC fails and the sender's policy is `quarantine` or `reject` ([verdict.ts](../apps/api/src/lib/verdict.ts)).
 8. **Store idempotently** — `INSERT … ON CONFLICT (ses_message_id, address) DO NOTHING`. SNS is at-least-once; this makes a re-delivery a no-op.
-9. **Forward (optional)** — only if the destination completed double-opt-in (`forwarding_verified_at`), so the app can't be turned into a one-hop spam relay.
+9. **Forward (optional)** — only if the destination completed double-opt-in (`forwarding_verified_at`) and the mail isn't spam, so the app can't be turned into a one-hop spam relay. The outcome is stored on the email.
 
 If step 4–8 throws (a transient S3/DB error), the webhook returns **5xx** so SNS retries with backoff rather than dropping the mail. A malformed payload returns 200 (a retry can't fix it). The idempotent write makes those retries safe.
 
 ## Outbound: sending mail
 
-Two paths, both straight to SES:
-
-- **Web compose** — `POST /api/emails/send` → `SES SendEmail` ([emails.ts](../apps/api/src/routes/emails.ts)). Sender ownership is checked, the `From` display name is sanitized against header-injection, and SES errors map to clear 4xx (e.g. the sandbox "recipient not verified" → 422).
-- **Per-domain SMTP** — each domain gets SES SMTP credentials (the secret stored AES-256-GCM encrypted, [secret-box.ts](../apps/api/src/lib/secret-box.ts)) to paste into Gmail "Send as", Apple Mail, etc.
+`POST /api/emails/send` → `SES SendRawEmail` ([outbound.ts](../apps/api/src/services/outbound.ts)). The email is stored as `sending` before the SES call, so a crash can't leave a sent mail without a record. Sender ownership is checked, the `From` display name is sanitized against header-injection, and SES errors map to clear 4xx (e.g. the sandbox "recipient not verified" → 422).
+There is no SMTP submission: SES SMTP passwords must be derived from an IAM key, which the app doesn't issue. If you run your own relay that checks logins against `smtp_credentials` (secrets are AES-256-GCM encrypted, [secret-box.ts](../apps/api/src/lib/secret-box.ts)), set `SMTP_HOST` and the app shows credentials per domain.
 
 SES signs everything with DKIM using the keys published during domain setup.
 
-## Bounces & complaints
+## Delivery tracking
 
-SES publishes bounce/complaint notifications to the `selfinbox-ses-bounce` topic → `/api/webhooks/ses/bounce` (same verification path):
+When a domain becomes active, the app points its SES delivery, bounce and complaint notifications at `SNS_FEEDBACK_TOPIC_ARN` → `/api/webhooks/ses/bounce` (same verification path, [delivery.ts](../apps/api/src/services/delivery.ts)). The SES message id links each event to the email:
 
-- **Hard bounce** → the address is deactivated.
-- **Complaint** → recorded; once a user crosses a rolling threshold (default 3 in 30 days) the account is **suspended** from sending. One complaint never suspends.
+- **Delivery / bounce / complaint** → stored as the email's status. The most severe result wins, since events arrive per recipient and out of order.
+- **Permanent failure of a forwarded copy** → forwarding to that destination stops until it confirms again.
+- **Complaint** → also counted; once a user crosses a rolling threshold (default 3 in 30 days) the account is **suspended** from sending. One complaint never suspends.
 
 ## DNS
 
@@ -89,12 +89,14 @@ The poller re-checks DNS + SES status and flips the domain to `active`.
 The webhook is a public, unauthenticated endpoint (it has to be — SNS posts to it). Everything below is what keeps that safe:
 
 - **SNS signature verification** ([sns-verify.ts](../apps/api/src/lib/sns-verify.ts)) — dependency-free. Fetches the signing cert (host pinned to `sns.<region>.amazonaws.com`, cached with a TTL), rebuilds the canonical string-to-sign per the AWS spec, and verifies with the cert's public key. Supports SignatureVersion 1 (SHA1) and 2 (SHA256); rejects anything else. A **±1h timestamp window** blocks replay of an old captured notification.
-- **TopicArn allowlist** — defense in depth: pin the exact inbound/bounce topics so a *different* topic in the same account can't drive the endpoint.
+- **Topic check** — topics from other AWS accounts are rejected. `SNS_ALLOWED_TOPIC_ARNS` pins the exact topics, so another one in the same account can't drive the endpoint either.
 - **SubscribeURL host check** — the auto-confirm only follows `SubscribeURL`s on the AWS SNS domain (SSRF guard).
 - **Bucket pinning** — the inbound handler reads from `S3_INBOUND_BUCKET` only, never a bucket named in the (even signed) payload. Limits blast radius.
 - **S3 key validation** — traversal, leading slash, length and charset checks before any `GetObject`.
 - **Idempotent writes** — `UNIQUE(ses_message_id, address)` so at-least-once delivery can't duplicate.
 - **Attachment hostility** — sniff, quarantine, never put the filename in an object key, SSE-AES256 at rest, and a hardened download path (see [SELF_HOSTING.md → Attachment security](SELF_HOSTING.md#attachment-security)).
+- **Domain ownership** — accounts other than the first one publish an extra `_selfinbox` TXT record, because the SES identity is shared by the whole AWS account and proves nothing about *which* user owns the domain.
+- **Email HTML** — sanitized, then rendered in a sandboxed iframe without scripts. Its CSP blocks remote images until the reader allows them.
 - **Auth** — JWTs carry a `token_version` checked on every request, so a password reset / change instantly invalidates older tokens. Auth routes are rate-limited.
 
 ---
@@ -128,8 +130,8 @@ For a personal or small-team inbox, SNS → HTTPS is the right amount of machine
 
 - **S3** bucket `selfinbox-inbound-<account-id>` (versioned, public access blocked, bucket policy allowing only SES `PutObject`).
 - **SNS** topics `selfinbox-ses-inbound` and `selfinbox-ses-bounce` (+ HTTPS subscriptions when run from a public `APP_URL`).
-- **IAM** user `selfinbox-app` with a least-privilege inline policy (SES send/verify, S3 get/put on the one bucket) — this is the key the app runs with.
-- **SES** receipt rule set `selfinbox-default` + rule `selfinbox-inbound` (S3 + SNS actions), set active.
+- **IAM** user `selfinbox-app` with a least-privilege inline policy (SES send/verify/notifications, S3 get/put/delete on the one bucket) — this is the key the app runs with.
+- **SES** receipt rule set `selfinbox-default` + rule `selfinbox-inbound` (S3 action that notifies SNS), set active.
 
 See [`AWS_SETUP.md`](AWS_SETUP.md) for the full walkthrough and the operator-vs-app privilege split.
 
@@ -143,7 +145,7 @@ See [`AWS_SETUP.md`](AWS_SETUP.md) for the full walkthrough and the operator-vs-
 | `domains` | verified domains (`UNIQUE(domain)`), SES tokens |
 | `dns_records` | generated MX/SPF/DKIM/DMARC + verified flag |
 | `email_addresses` | per-domain addresses, catch-all, forwarding (double-opt-in) |
-| `emails` | sent + received (`UNIQUE(ses_message_id, address)`), S3 key, attachment metadata (JSONB) |
-| `smtp_credentials` | per-domain SMTP secret (encrypted) |
+| `emails` | sent + received (`UNIQUE(ses_message_id, address)`), S3 key, attachment metadata (JSONB), spam verdict, delivery + forward status |
+| `smtp_credentials` | per-domain SMTP secret (encrypted), only with your own relay |
 | `bounce_events` | bounce + complaint audit log |
 | `email_tokens` / `forwarding_tokens` | hashed verification / confirmation tokens |

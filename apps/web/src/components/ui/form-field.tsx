@@ -23,9 +23,9 @@ export function FormField({ label, htmlFor, error, hint, className, labelClassNa
       )}
       {children}
       {error ? (
-        <p className="mt-1 text-xs text-status-error">{error}</p>
+        <p className="mt-1.5 text-[13px] text-status-error">{error}</p>
       ) : hint ? (
-        <p className="mt-1.5 text-xs text-muted-foreground">{hint}</p>
+        <p className="mt-1.5 text-[13px] text-muted-foreground">{hint}</p>
       ) : null}
     </div>
   )

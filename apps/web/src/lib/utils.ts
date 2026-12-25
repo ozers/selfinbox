@@ -13,8 +13,10 @@ export function errorMessage(err: unknown, fallback: string): string {
 
 // The address to reply or forward from. Mail caught by a catch-all is stored
 // under `*@domain`, which can't send, so answer from the mailbox it was sent to.
-export function replySender(email: { address: string; to: string[]; cc: string[] }): string {
+export function replySender(email: { address: string; deliveredTo: string | null; to: string[]; cc: string[] }): string {
   if (!email.address.startsWith("*@")) return email.address
+  if (email.deliveredTo) return email.deliveredTo
+  // Mail stored before the recipient was recorded: guess from the headers.
   const suffix = email.address.slice(1).toLowerCase()
   const match = [...email.to, ...email.cc].find((a) => a.toLowerCase().endsWith(suffix))
   if (!match) throw new Error("Couldn't tell which address this email was sent to")
@@ -22,7 +24,16 @@ export function replySender(email: { address: string; to: string[]; cc: string[]
 }
 
 // Single source of truth for client-side email format checks.
-export const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
+/** Split "a@x.com, b@y.com" into addresses. */
+export function parseAddressList(value: string): string[] {
+  return value.split(/[,;\s]+/).filter(Boolean)
+}
+
+export function withSubjectPrefix(prefix: "Re" | "Fwd", subject: string): string {
+  return subject.toLowerCase().startsWith(`${prefix.toLowerCase()}:`) ? subject : `${prefix}: ${subject}`
+}
 
 export function isValidEmail(value: string): boolean {
   return EMAIL_REGEX.test(value)
@@ -50,19 +61,27 @@ export function domainColorMap(domains: Array<{ domain: string; createdAt: strin
   )
 }
 
-// `compact` drops the " ago" suffix for tight layouts (dashboard activity feed).
-export function formatRelativeTime(date: Date, opts?: { compact?: boolean }): string {
-  const suffix = opts?.compact ? "" : " ago"
-  const now = new Date()
-  const diff = now.getTime() - date.getTime()
-  const minutes = Math.floor(diff / 60000)
-  if (minutes < 1) return "just now"
-  if (minutes < 60) return `${minutes}m${suffix}`
-  const hours = Math.floor(minutes / 60)
-  if (hours < 24) return `${hours}h${suffix}`
-  const days = Math.floor(hours / 24)
-  if (days < 7) return `${days}d${suffix}`
-  return opts?.compact
-    ? date.toLocaleDateString()
-    : date.toLocaleDateString("en-US", { month: "short", day: "numeric" })
+const DAY_MS = 86_400_000
+
+// Whole calendar days between a date and today, in the reader's time zone.
+function daysAgo(date: Date): number {
+  const midnight = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
+  return Math.round((midnight(new Date()) - midnight(date)) / DAY_MS)
+}
+
+/** Heading for a stretch of the mail list: "Today", "Yesterday", "This week", "December 2026". */
+export function dayGroup(date: Date): string {
+  const days = daysAgo(date)
+  if (days <= 0) return "Today"
+  if (days === 1) return "Yesterday"
+  if (days < 7) return "Last 7 days"
+  return date.toLocaleDateString(undefined, { month: "long", year: "numeric" })
+}
+
+/** The shortest unambiguous time for a list row, given the heading above it. */
+export function formatListTime(date: Date): string {
+  const days = daysAgo(date)
+  if (days <= 1) return date.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })
+  if (days < 7) return date.toLocaleDateString(undefined, { weekday: "short" })
+  return date.toLocaleDateString(undefined, { month: "short", day: "numeric" })
 }

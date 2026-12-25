@@ -65,7 +65,3 @@ export function decrypt(value: string): string {
   const dec = Buffer.concat([decipher.update(ct), decipher.final()]);
   return dec.toString("utf8");
 }
-
-export function isEncrypted(value: string): boolean {
-  return typeof value === "string" && value.startsWith(PREFIX);
-}

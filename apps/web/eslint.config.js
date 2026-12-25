@@ -24,4 +24,10 @@ export default defineConfig([
       '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_' }],
     },
   },
+  {
+    // Context providers live next to their hook, and button styles next to the button. The rule only protects hot
+    // reload state in dev, which isn't worth splitting each of these in two.
+    files: ['src/lib/**/*.tsx', 'src/components/ui/{toast,button}.tsx'],
+    rules: { 'react-refresh/only-export-components': 'off' },
+  },
 ])

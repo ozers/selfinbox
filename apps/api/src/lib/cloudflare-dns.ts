@@ -1,57 +1,84 @@
 import sql from "../db.js";
+import { HttpError } from "./http.js";
 
 const CF_API = "https://api.cloudflare.com/client/v4";
+const ALREADY_EXISTS = new Set([81053, 81057, 81058]);
 
-async function cfFetch(token: string, path: string, options?: RequestInit) {
-  const res = await fetch(`${CF_API}${path}`, {
-    ...options,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-    },
-  });
-  return res.json() as Promise<any>;
+interface CloudflareResponse<T> {
+  success: boolean;
+  result?: T;
+  errors?: { code: number; message: string }[];
 }
 
-export async function createCloudflareDnsRecords(token: string, domainName: string, domainId: string) {
-  const records = await sql`SELECT * FROM dns_records WHERE domain_id = ${domainId}`;
+export interface CloudflareResult {
+  created: number;
+  skipped: number;
+  /** Records that need the user's attention, e.g. an SPF record to merge by hand. */
+  failed: string[];
+}
 
-  const zoneData = await cfFetch(token, `/zones?name=${domainName}`);
-  if (!zoneData.success || !zoneData.result?.length) {
-    throw new Error(
-      "Domain not found in Cloudflare. Make sure it's added to your account and the token has Zone:DNS:Edit permission."
-    );
+async function cfFetch<T>(token: string, path: string, init?: RequestInit): Promise<CloudflareResponse<T>> {
+  const res = await fetch(`${CF_API}${path}`, {
+    ...init,
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+  });
+  return (await res.json()) as CloudflareResponse<T>;
+}
+
+/** Find the zone that holds a domain, walking up so mail.example.com finds example.com. */
+async function findZone(token: string, domain: string): Promise<string> {
+  const labels = domain.split(".");
+  for (let i = 0; i <= labels.length - 2; i++) {
+    const name = labels.slice(i).join(".");
+    const zones = await cfFetch<{ id: string }[]>(token, `/zones?name=${encodeURIComponent(name)}`);
+    if (zones.result?.[0]) return zones.result[0].id;
   }
+  throw new HttpError(
+    400,
+    "Domain not found in Cloudflare. Make sure it's added to your account and the token has Zone:DNS:Edit permission.",
+  );
+}
 
-  const zoneId = zoneData.result[0].id;
-  let created = 0;
-  let skipped = 0;
+function toPayload(rec: { type: string; name: string; value: string }) {
+  if (rec.type === "MX") {
+    const [priority, content] = rec.value.split(" ");
+    return { type: "MX", name: rec.name, content, priority: Number(priority), ttl: 1 };
+  }
+  return { type: rec.type, name: rec.name, content: rec.value, ttl: 1, ...(rec.type === "CNAME" ? { proxied: false } : {}) };
+}
+
+/** SPF and DMARC allow one record per name; adding a second breaks both. */
+async function hasConflictingPolicy(token: string, zoneId: string, rec: { name: string; value: string }): Promise<boolean> {
+  const version = /^v=(spf1|DMARC1)\b/i.exec(rec.value)?.[0];
+  if (!version) return false;
+  const existing = await cfFetch<{ content: string }[]>(
+    token,
+    `/zones/${zoneId}/dns_records?type=TXT&name=${encodeURIComponent(rec.name)}`,
+  );
+  return (existing.result ?? []).some((r) => r.content.replace(/^"/, "").toLowerCase().startsWith(version.toLowerCase()));
+}
+
+export async function createCloudflareDnsRecords(token: string, domain: string, domainId: string): Promise<CloudflareResult> {
+  const records = await sql<{ type: string; name: string; value: string }[]>`
+    SELECT type, name, value FROM dns_records WHERE domain_id = ${domainId}
+  `;
+  const zoneId = await findZone(token, domain);
+  const result: CloudflareResult = { created: 0, skipped: 0, failed: [] };
 
   for (const rec of records) {
-    let payload: Record<string, unknown>;
-
-    if (rec.type === "MX") {
-      const spaceIdx = (rec.value as string).indexOf(" ");
-      const priority = Number((rec.value as string).slice(0, spaceIdx));
-      const content = (rec.value as string).slice(spaceIdx + 1);
-      payload = { type: "MX", name: rec.name, content, priority, ttl: 1 };
-    } else if (rec.type === "CNAME") {
-      payload = { type: "CNAME", name: rec.name, content: rec.value, ttl: 1, proxied: false };
-    } else {
-      payload = { type: rec.type, name: rec.name, content: rec.value, ttl: 1 };
+    if (await hasConflictingPolicy(token, zoneId, rec)) {
+      // An existing DMARC policy is fine as is; SPF has to include SES.
+      if (/^v=spf1/i.test(rec.value)) result.failed.push(`${rec.name}: SPF record exists — make sure it contains include:amazonses.com`);
+      else result.skipped++;
+      continue;
     }
-
-    const result = await cfFetch(token, `/zones/${zoneId}/dns_records`, {
+    const response = await cfFetch(token, `/zones/${zoneId}/dns_records`, {
       method: "POST",
-      body: JSON.stringify(payload),
+      body: JSON.stringify(toPayload(rec)),
     });
-
-    if (result.success) {
-      created++;
-    } else if (result.errors?.some((e: any) => e.code === 81057)) {
-      skipped++; // record already exists — treat as success
-    }
+    if (response.success) result.created++;
+    else if (response.errors?.some((e) => ALREADY_EXISTS.has(e.code))) result.skipped++;
+    else result.failed.push(`${rec.type} ${rec.name}: ${response.errors?.[0]?.message ?? "unknown error"}`);
   }
-
-  return { created, skipped, total: records.length };
+  return result;
 }
